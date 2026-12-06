@@ -1,10 +1,10 @@
-name: Build GreyPulseX
+name: Build GreyPulse
 
 on:
   push:
     branches: [ main, master ]
     paths:
-      - '.github/workflows/build.yml'
+      - '.github/workflows/*.yml'
   workflow_dispatch:
 
 jobs:
@@ -31,12 +31,12 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-greypulsex-${{ hashFiles('.github/workflows/build.yml') }}
-          restore-keys: gradle-greypulsex-
+          key: gradle-greypulse-${{ hashFiles('.github/workflows/*.yml') }}
+          restore-keys: gradle-greypulse-
 
       - name: Generate project structure
         run: |
-          mkdir -p app/src/main/java/com/grey/pulsex
+          mkdir -p app/src/main/java/com/grey/pulse
           mkdir -p app/src/main/res/values
 
           cat > settings.gradle.kts << 'EOF'
@@ -54,7 +54,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "GreyPulseX"
+          rootProject.name = "GreyPulse"
           include(":app")
           EOF
 
@@ -85,23 +85,24 @@ jobs:
           val buildNum = (System.getenv("BUILD_NUMBER") ?: "1").toInt()
 
           android {
-              namespace = "com.grey.pulsex"
+              namespace = "com.grey.pulse"
               compileSdk = 36
 
               defaultConfig {
-                  applicationId = "com.grey.pulsex"
+                  applicationId = "com.grey.pulse"
                   minSdk = 26
                   targetSdk = 36
-                  versionCode = buildNum
+                  versionCode = 2000 + buildNum
                   versionName = buildNum.toString()
               }
 
               signingConfigs {
-                  create("dummy") {
-                      storeFile = file("dummy.keystore")
-                      storePassword = "password"
-                      keyAlias = "dummy"
-                      keyPassword = "password"
+                  create("release") {
+                      storeFile = file("release.keystore")
+                      storeType = "pkcs12"
+                      storePassword = "greyb2024"
+                      keyAlias = "greyb"
+                      keyPassword = "greyb2024"
                   }
               }
 
@@ -110,7 +111,7 @@ jobs:
                       isMinifyEnabled = false
                       isShrinkResources = false
                       isDebuggable = false
-                      signingConfig = signingConfigs.getByName("dummy")
+                      signingConfig = signingConfigs.getByName("release")
                   }
               }
 
@@ -167,7 +168,6 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-              <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
               <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -179,7 +179,7 @@ jobs:
                   android:allowBackup="false"
                   android:icon="@mipmap/ic_launcher"
                   android:roundIcon="@mipmap/ic_launcher_round"
-                  android:label="GreyPulseX"
+                  android:label="GreyPulse"
                   android:theme="@style/AppTheme">
 
                   <activity
@@ -211,7 +211,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
-                  <item name="android:windowBackground">#FF2B2B30</item>
+                  <item name="android:windowBackground">#FF0E0E10</item>
                   <item name="android:statusBarColor">#00000000</item>
                   <item name="android:navigationBarColor">#00000000</item>
               </style>
@@ -221,12 +221,12 @@ jobs:
           cat > app/src/main/res/values/strings.xml << 'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="app_name">GreyPulseX</string>
+              <string name="app_name">GreyPulse</string>
           </resources>
           EOF
 
-          cat > app/src/main/java/com/grey/pulsex/Audio.kt << 'KOTLIN_EOF'
-          package com.grey.pulsex
+          cat > app/src/main/java/com/grey/pulse/Audio.kt << 'KOTLIN_EOF'
+          package com.grey.pulse
 
           import androidx.annotation.OptIn
           import androidx.media3.common.C
@@ -237,64 +237,13 @@ jobs:
           import kotlin.math.PI
           import kotlin.math.abs
           import kotlin.math.cos
-          import kotlin.math.exp
-          import kotlin.math.log10
-          import kotlin.math.max
           import kotlin.math.pow
           import kotlin.math.sin
-          import kotlin.math.sqrt
 
           data class EqBand(val freq: Int, val gain: Int)
 
-          /** Fixed analysis ranges that feed the HTML visualizers (GreyPulse.levels / mid). */
-          object Cfg {
-              @Volatile var bassLo = 16          // Hz, levels[0]
-              @Volatile var bassHi = 60          // Hz, levels[11]
-              @Volatile var midLo = 1000         // Hz, GreyPulse.mid
-              @Volatile var midHi = 4000
-              @Volatile var beatSens = 1f
-              @Volatile var rangeVersion = 0
-          }
-
-          /**
-           * Shared in-process bridge between the audio thread (BusProcessor) and the UI.
-           *  levels[] : 12 bass bands from Cfg.bassLo to Cfg.bassHi Hz, each 0..1
-           *  mid      : average level of the mid range, 0..1
-           *  beat queue: detected beats (wall-clock nanoTime, strength, kind 0=beat 1=bar 2=8-bar phrase)
-           *  analyzeOn : analysis only runs while an HTML visualizer is selected (saves battery)
-           */
+          /** Shared in-process bridge between the UI and the audio chain. */
           object AudioBus {
-              const val BANDS = 12
-              const val QN = 16
-
-              @Volatile var analyzeOn = false
-
-              /** Offset > 0: the music itself is delayed by this many ms so the visuals lead it. */
-              @Volatile var audioDelayMs = 0
-              /** Set on seek/skip so the delay line forgets old audio. */
-              @Volatile var flushDelay = false
-
-              @JvmField val levels = FloatArray(BANDS)
-              @Volatile var mid = 0f
-              @Volatile var lastUpdateNs = 0L
-
-              @Volatile var bpm = 0f
-              @Volatile var bpmNs = 0L
-
-              @JvmField val beatNs = LongArray(QN)
-              @JvmField val beatStr = FloatArray(QN)
-              @JvmField val beatKind = IntArray(QN)
-              @Volatile var beatHead = 0
-
-              fun pushBeat(ns: Long, str: Float, kind: Int) {
-                  val h = beatHead
-                  val i = h % QN
-                  beatNs[i] = ns
-                  beatStr[i] = str
-                  beatKind[i] = kind
-                  beatHead = h + 1
-              }
-
               @Volatile var eqOn = false
               @Volatile var eqBands: List<EqBand> = emptyList()
               @Volatile var eqVersion = 0
@@ -306,41 +255,33 @@ jobs:
               }
           }
 
+          /** Where playback really is, in the same time base as the audio buffers. */
+          object Clock {
+              private class Mark(val posUs: Long, val atNs: Long)
+              @Volatile private var mark: Mark? = null
+              @Volatile var inputUs = Long.MIN_VALUE      // time stamp of the buffer entering the audio chain
+
+              fun set(posUs: Long) { mark = Mark(posUs, System.nanoTime()) }
+              fun clear() { mark = null; inputUs = Long.MIN_VALUE }
+
+              fun nowUs(nowNs: Long): Long {
+                  val m = mark ?: return Long.MIN_VALUE
+                  return m.posUs + ((nowNs - m.atNs) / 1000L).coerceIn(0L, 100_000L)
+              }
+          }
+
           /**
-           * Sits in ExoPlayer's audio chain (16-bit PCM only):
-           *  1) user EQ: one peaking biquad per band (gain -50..0 dB)
-           *  2) bass + mid + beat analysis (only when AudioBus.analyzeOn) -> AudioBus
-           * Analysis runs AFTER the EQ, so the visuals follow what you actually hear.
+           * Sits in ExoPlayer's audio chain (16-bit PCM only): user EQ, then bass analysis.
+           * It runs AHEAD of the speaker, so every analysis frame is stamped with its audio time.
            */
           @OptIn(UnstableApi::class)
           class BusProcessor : BaseAudioProcessor() {
 
-              companion object {
-                  private const val N = 256          // bass Goertzel window (decimated samples)
-                  private const val HOP = 32
-                  private const val EQ_Q = 1.0
-                  private const val N2 = 512         // mid Goertzel window (raw samples)
-                  private const val HOP2 = 256
-                  private const val MID_BANDS = 6
-                  private const val BLK = 16         // beat energy block (decimated samples)
-                  private const val BH = 48          // beat energy history (blocks, ~0.55 s)
-                  private const val BT = 12          // beat times kept for tempo
-                  private val WIN = FloatArray(N) { (0.5 - 0.5 * cos(2.0 * PI * it / (N - 1))).toFloat() }
-                  private val WIN2 = FloatArray(N2) { (0.5 - 0.5 * cos(2.0 * PI * it / (N2 - 1))).toFloat() }
-              }
-
               private var sr = 44100
               private var ch = 2
-              private var chunkNs = 0L
-              private var curFrame = 0
-              private var framesTotal = 0L
-
-              // audio delay line (only used when Offset > 0), up to 5 s
-              private var dring = ShortArray(0)
-              private var dCap = 0
-              private var dWrite = 0
-              private var dFilled = 0
-              private var tmpS = ShortArray(2)
+              private var analyzer: BassAnalyzer? = null
+              private var frameCount = 0L
+              private var baseUs = Long.MIN_VALUE
 
               // EQ state (audio thread only)
               private var eqVersionApplied = -1
@@ -349,135 +290,39 @@ jobs:
               private var coef = DoubleArray(0)
               private var st = DoubleArray(0)
 
-              // retune
-              private var rangeApplied = -1
-              private var dec = 32
-              private var lpA = 0.0
-              private val gk = DoubleArray(AudioBus.BANDS)
-              private val midK = DoubleArray(MID_BANDS)
-
-              // bass analysis
-              private var decCount = 0
-              private var lp1 = 0.0
-              private var lp2 = 0.0
-              private val ring = FloatArray(N)
-              private var ringPos = 0
-              private var hopCount = 0
-
-              // mid analysis
-              private val ring2 = FloatArray(N2)
-              private var ring2Pos = 0
-              private var hop2Count = 0
-
-              // beat detection
-              private var blkAcc = 0.0
-              private var blkN = 0
-              private val eHist = DoubleArray(BH)
-              private var ehPos = 0
-              private var ehFill = 0
-              private var ehSum = 0.0
-              private var ePrev = 0.0
-              private var sinceBeat = 10.0
-              private var lastBeatT = -10.0
-              private val bt = DoubleArray(BT)
-              private var btN = 0
-              private var period = 0.0
-              private var beatIdx = 0
-              private var barIdx = 0
-              private var downPhase = 0
-              private val phaseAcc = FloatArray(4)
-
               override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
                   if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
                       inputAudioFormat.channelCount < 1 || inputAudioFormat.channelCount > 8
                   ) {
                       return AudioProcessor.AudioFormat.NOT_SET // inactive, audio still plays
                   }
-                  sr = inputAudioFormat.sampleRate
-                  ch = inputAudioFormat.channelCount
-                  dCap = sr * 5 + 2
-                  dring = ShortArray(dCap * ch)
-                  dWrite = 0
-                  dFilled = 0
-                  tmpS = ShortArray(ch)
-                  dec = 0
-                  retune()
-                  lp1 = 0.0; lp2 = 0.0
-                  eqVersionApplied = -1
-                  nBands = 0
-                  st = DoubleArray(0)
-                  resetBeat()
                   return inputAudioFormat
               }
 
-              private fun resetAnalysis() {
-                  decCount = 0; hopCount = 0; ringPos = 0
-                  java.util.Arrays.fill(ring, 0f)
-                  blkAcc = 0.0; blkN = 0
-                  java.util.Arrays.fill(eHist, 0.0)
-                  ehPos = 0; ehFill = 0; ehSum = 0.0; ePrev = 0.0
-              }
-
-              private fun resetBeat() {
-                  resetAnalysis()
-                  java.util.Arrays.fill(ring2, 0f)
-                  ring2Pos = 0; hop2Count = 0
-                  sinceBeat = 10.0; lastBeatT = -10.0
-                  btN = 0; period = 0.0
-                  beatIdx = 0; barIdx = 0; downPhase = 0
-                  java.util.Arrays.fill(phaseAcc, 0f)
-              }
-
-              /** Recompute the Goertzel frequency tables from the current settings. */
-              private fun retune() {
-                  val lo = Cfg.bassLo.toDouble().coerceAtLeast(5.0)
-                  val hi = Cfg.bassHi.toDouble().coerceAtLeast(lo + 5.0)
-                  val target = max(1400.0, hi * 6.0)
-                  val newDec = max(1, (sr / target).toInt())
-                  val fsD = sr.toDouble() / newDec
-                  for (i in 0 until AudioBus.BANDS) {
-                      val f = lo + i * (hi - lo) / (AudioBus.BANDS - 1.0)
-                      gk[i] = 2.0 * cos(2.0 * PI * f / fsD)
-                  }
-                  lpA = 1.0 - exp(-2.0 * PI * max(200.0, hi * 1.6) / sr)
-                  if (newDec != dec) {
-                      dec = newDec
-                      resetAnalysis()
-                  }
-                  val mlo = Cfg.midLo.toDouble().coerceAtLeast(100.0)
-                  val mhi = Cfg.midHi.toDouble().coerceAtLeast(mlo * 1.2).coerceAtMost(sr * 0.45)
-                  for (i in 0 until MID_BANDS) {
-                      val f = mlo * (mhi / mlo).coerceAtLeast(1.01).pow(i / (MID_BANDS - 1.0))
-                      midK[i] = 2.0 * cos(2.0 * PI * f / sr)
-                  }
-                  rangeApplied = Cfg.rangeVersion
+              override fun onFlush() {
+                  if (inputAudioFormat.sampleRate <= 0) return
+                  sr = inputAudioFormat.sampleRate
+                  ch = inputAudioFormat.channelCount
+                  analyzer = BassAnalyzer(sr)
+                  frameCount = 0L
+                  baseUs = Long.MIN_VALUE
+                  eqVersionApplied = -1
+                  nBands = 0
+                  st = DoubleArray(0)
+                  Frames.clear()
               }
 
               override fun queueInput(inputBuffer: ByteBuffer) {
                   val n = inputBuffer.remaining()
                   if (n == 0) return
                   val out = replaceOutputBuffer(n)
-                  if (rangeApplied != Cfg.rangeVersion) retune()
+                  if (baseUs == Long.MIN_VALUE) baseUs = Clock.inputUs
                   syncEq()
-                  chunkNs = System.nanoTime()
                   val on = AudioBus.eqOn && nBands > 0
-                  val an = AudioBus.analyzeOn
-                  val dFrames = (AudioBus.audioDelayMs.toLong() * sr / 1000L).toInt().coerceIn(0, dCap - 2)
-                  if (AudioBus.flushDelay) {
-                      AudioBus.flushDelay = false
-                      dFilled = 0
-                      dWrite = 0
-                  }
-                  if (dFrames == 0) {
-                      dFilled = 0
-                      dWrite = 0
-                  }
                   if (on && !eqWasOn) java.util.Arrays.fill(st, 0.0)
                   eqWasOn = on
                   val frames = n / (2 * ch)
                   for (f in 0 until frames) {
-                      curFrame = f
-                      framesTotal++
                       var mono = 0.0
                       for (c in 0 until ch) {
                           var x = inputBuffer.getShort().toDouble() / 32768.0
@@ -493,49 +338,13 @@ jobs:
                               }
                           }
                           val v = Math.round(x * 32768.0).coerceIn(-32768L, 32767L).toInt()
-                          tmpS[c] = v.toShort()
+                          out.putShort(v.toShort())
                           mono += x
                       }
-                      if (dFrames == 0) {
-                          for (c in 0 until ch) out.putShort(tmpS[c])
-                      } else {
-                          val base = dWrite * ch
-                          for (c in 0 until ch) dring[base + c] = tmpS[c]
-                          if (dFilled < dCap) dFilled++
-                          if (dFrames < dFilled) {
-                              var rf = dWrite - dFrames
-                              if (rf < 0) rf += dCap
-                              val rb = rf * ch
-                              for (c in 0 until ch) out.putShort(dring[rb + c])
-                          } else {
-                              for (c in 0 until ch) out.putShort(0.toShort())
-                          }
-                          dWrite++
-                          if (dWrite == dCap) dWrite = 0
-                      }
-                      if (an) analyze(mono / ch)
+                      analyzer?.feed(mono / ch, frameCount++, baseUs)
                   }
                   while (inputBuffer.hasRemaining()) out.put(inputBuffer.get())
                   out.flip()
-              }
-
-              /** End of the song: play out what is still waiting in the delay line. */
-              override fun onQueueEndOfStream() {
-                  val dFrames = (AudioBus.audioDelayMs.toLong() * sr / 1000L).toInt().coerceIn(0, dCap - 2)
-                  if (dFrames == 0 || dFilled == 0) return
-                  val pending = if (dFrames < dFilled) dFrames else dFilled
-                  val out = replaceOutputBuffer(pending * ch * 2)
-                  var rf = dWrite - pending
-                  if (rf < 0) rf += dCap
-                  for (i in 0 until pending) {
-                      val rb = rf * ch
-                      for (c in 0 until ch) out.putShort(dring[rb + c])
-                      rf++
-                      if (rf == dCap) rf = 0
-                  }
-                  out.flip()
-                  dFilled = 0
-                  dWrite = 0
               }
 
               private fun syncEq() {
@@ -567,164 +376,250 @@ jobs:
                   }
               }
 
-              private fun analyze(x: Double) {
-                  // ---- mid (raw samples)
-                  ring2[ring2Pos] = x.toFloat()
-                  ring2Pos = (ring2Pos + 1) % N2
-                  hop2Count++
-                  if (hop2Count >= HOP2) {
-                      hop2Count = 0
-                      computeMid()
-                  }
-
-                  // ---- bass (low-pass + decimate)
-                  lp1 += lpA * (x - lp1)
-                  lp2 += lpA * (lp1 - lp2)
-                  decCount++
-                  if (decCount < dec) return
-                  decCount = 0
-
-                  // beat energy blocks
-                  blkAcc += lp2 * lp2
-                  blkN++
-                  if (blkN >= BLK) {
-                      val e = blkAcc / BLK
-                      blkAcc = 0.0
-                      blkN = 0
-                      onBlock(e)
-                  }
-
-                  ring[ringPos] = lp2.toFloat()
-                  ringPos = (ringPos + 1) % N
-                  hopCount++
-                  if (hopCount < HOP) return
-                  hopCount = 0
-                  computeBass()
-              }
-
-              private fun computeBass() {
-                  val lv = AudioBus.levels
-                  for (i in 0 until AudioBus.BANDS) {
-                      val k = gk[i]
-                      var s1 = 0.0
-                      var s2 = 0.0
-                      var p = ringPos
-                      for (j in 0 until N) {
-                          val s0 = ring[p].toDouble() * WIN[j].toDouble() + k * s1 - s2
-                          s2 = s1
-                          s1 = s0
-                          p++
-                          if (p == N) p = 0
-                      }
-                      val power = s1 * s1 + s2 * s2 - k * s1 * s2
-                      val amp = sqrt(max(power, 0.0)) / (N / 4.0)
-                      val db = 20.0 * log10(amp + 1e-9)
-                      lv[i] = ((db + 60.0) / 57.0).coerceIn(0.0, 1.0).toFloat()
-                  }
-                  AudioBus.lastUpdateNs = System.nanoTime()
-              }
-
-              private fun computeMid() {
-                  var sum = 0.0
-                  for (i in 0 until MID_BANDS) {
-                      val k = midK[i]
-                      var s1 = 0.0
-                      var s2 = 0.0
-                      var p = ring2Pos
-                      for (j in 0 until N2) {
-                          val s0 = ring2[p].toDouble() * WIN2[j].toDouble() + k * s1 - s2
-                          s2 = s1
-                          s1 = s0
-                          p++
-                          if (p == N2) p = 0
-                      }
-                      val power = s1 * s1 + s2 * s2 - k * s1 * s2
-                      val amp = sqrt(max(power, 0.0)) / (N2 / 4.0)
-                      val db = 20.0 * log10(amp + 1e-9)
-                      sum += ((db + 70.0) / 50.0).coerceIn(0.0, 1.0)
-                  }
-                  AudioBus.mid = (sum / MID_BANDS).toFloat()
-              }
-
-              // ------------------------------------------------------------ beats
-              private fun onBlock(e: Double) {
-                  val dtB = BLK.toDouble() * dec / sr
-                  sinceBeat += dtB
-                  val avg = if (ehFill > 0) ehSum / ehFill else 0.0
-                  ehSum -= eHist[ehPos]
-                  eHist[ehPos] = e
-                  ehSum += e
-                  ehPos = (ehPos + 1) % BH
-                  if (ehFill < BH) ehFill++
-
-                  val thr = 1.25 + 0.5 / Cfg.beatSens.toDouble().coerceAtLeast(0.1)
-                  val minGap = if (period > 0.0) max(0.22, period * 0.55) else 0.25
-                  if (ehFill >= BH / 2 && avg > 0.0 && e > avg * thr && e > 1e-4 &&
-                      sinceBeat > minGap && e >= ePrev
-                  ) {
-                      fireBeat(e / avg, thr)
-                  }
-                  ePrev = e
-              }
-
-              private fun fireBeat(ratio: Double, thr: Double) {
-                  val t = framesTotal / sr.toDouble()
-                  if (t - lastBeatT > 2.0) {
-                      // silence or a new section: restart bar counting
-                      beatIdx = 0; barIdx = 0; downPhase = 0; btN = 0
-                      java.util.Arrays.fill(phaseAcc, 0f)
-                  }
-                  if (btN < BT) {
-                      bt[btN++] = t
-                  } else {
-                      System.arraycopy(bt, 1, bt, 0, BT - 1)
-                      bt[BT - 1] = t
-                  }
-                  lastBeatT = t
-                  sinceBeat = 0.0
-                  updateTempo()
-
-                  val str = (((ratio - thr) / 2.0).coerceIn(0.0, 1.0) * 0.7 + 0.3).toFloat()
-
-                  // bar position: the beat position (0..3) that keeps getting the loudest hits is "1"
-                  val ph = beatIdx % 4
-                  phaseAcc[ph] = phaseAcc[ph] * 0.8f + ratio.toFloat() * 0.2f
-                  var best = downPhase
-                  for (p in 0 until 4) {
-                      if (phaseAcc[p] > phaseAcc[best] * 1.15f) best = p
-                  }
-                  downPhase = best
-                  var kind = 0
-                  if (ph == downPhase) {
-                      barIdx++
-                      kind = if (barIdx % 8 == 0) 2 else 1
-                  }
-                  beatIdx++
-
-                  val ns = chunkNs + curFrame * 1_000_000_000L / sr
-                  AudioBus.pushBeat(ns, str, kind)
-              }
-
-              private fun updateTempo() {
-                  if (btN < 4) return
-                  val ibis = DoubleArray(btN - 1)
-                  for (i in 1 until btN) {
-                      var v = bt[i] - bt[i - 1]
-                      while (v < 0.37) v *= 2.0
-                      while (v >= 0.74) v /= 2.0
-                      ibis[i - 1] = v
-                  }
-                  ibis.sort()
-                  val med = ibis[ibis.size / 2]
-                  period = if (period > 0.0 && abs(med - period) / period < 0.12) period * 0.6 + med * 0.4 else med
-                  AudioBus.bpm = (60.0 / period).toFloat()
-                  AudioBus.bpmNs = System.nanoTime()
+              private companion object {
+                  const val EQ_Q = 1.0
               }
           }
           KOTLIN_EOF
 
-          cat > app/src/main/java/com/grey/pulsex/PlaybackService.kt << 'KOTLIN_EOF'
-          package com.grey.pulsex
+          cat > app/src/main/java/com/grey/pulse/Bass.kt << 'KOTLIN_EOF'
+          package com.grey.pulse
+
+          import kotlin.math.PI
+          import kotlin.math.cos
+          import kotlin.math.exp
+          import kotlin.math.log10
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.pow
+          import kotlin.math.sin
+          import kotlin.math.sqrt
+
+          /** Visualizer settings (menu > Visualizer). */
+          object Cfg {
+              @Volatile var lowHz = 25
+              @Volatile var highHz = 130
+              @Volatile var sens = 1f
+              @Volatile var height = 1f
+              @Volatile var point = 1.8f
+              @Volatile var tailMs = 70
+              @Volatile var shake = 1f
+              @Volatile var particles = 170
+              @Volatile var syncMs = 0
+
+              fun load(p: android.content.SharedPreferences) {
+                  lowHz = p.getInt("v_low", 25).coerceIn(20, 80)
+                  highHz = p.getInt("v_high", 130).coerceIn(90, 250)
+                  sens = p.getFloat("v_sens", 1f)
+                  height = p.getFloat("v_height", 1f)
+                  point = p.getFloat("v_point", 1.8f)
+                  tailMs = p.getInt("v_tail", 70)
+                  shake = p.getFloat("v_shake", 1f)
+                  particles = p.getInt("v_particles", 170)
+                  syncMs = p.getInt("v_sync", 0)
+              }
+
+              fun save(p: android.content.SharedPreferences) {
+                  p.edit().putInt("v_low", lowHz).putInt("v_high", highHz).putFloat("v_sens", sens)
+                      .putFloat("v_height", height).putFloat("v_point", point).putInt("v_tail", tailMs)
+                      .putFloat("v_shake", shake).putInt("v_particles", particles).putInt("v_sync", syncMs)
+                      .apply()
+              }
+
+              fun reset() {
+                  lowHz = 25; highHz = 130; sens = 1f; height = 1f; point = 1.8f
+                  tailMs = 70; shake = 1f; particles = 170; syncMs = 0
+              }
+          }
+
+          /** Finished analysis frames, each stamped with the audio time it belongs to. */
+          object Frames {
+              const val POINTS = 40
+              const val SIZE = 512
+              @JvmField val spec = Array(SIZE) { FloatArray(POINTS) }
+              @JvmField val level = FloatArray(SIZE)
+              @JvmField val timeUs = LongArray(SIZE)
+              @Volatile var head = 0
+              @Volatile var start = 0          // frames before this belong to an old position
+
+              fun clear() { start = head }
+
+              /** Index of the newest frame at or before t, or -1. */
+              fun find(t: Long): Int {
+                  val h = head
+                  val first = max(start, h - SIZE + 8)
+                  var i = h - 1
+                  while (i >= first) {
+                      val k = i % SIZE
+                      if (timeUs[k] <= t) return if (t - timeUs[k] < 200_000L) k else -1
+                      i--
+                  }
+                  return -1
+              }
+          }
+
+          /**
+           * Bass only analysis: low-pass, downsample to about 5.5 kHz, then
+           *  - a long FFT window (about 190 ms) for the shape of the wave
+           *  - a fast follower on the same signal for the punch of the kick
+           * 100 frames per second. Each frame is stamped at the window CENTRE.
+           */
+          class BassAnalyzer(private val sr: Int) {
+              private val dec = max(1, Math.round(sr / 5512f))
+              private val fs = sr.toDouble() / dec
+              private val hop = max(1, (fs / 100.0).toInt())
+              private val ring = FloatArray(WIN)
+              private var pos = 0
+              private var decN = 0
+              private var hopN = 0
+              private var count = 0L
+              private val re = DoubleArray(NFFT)
+              private val im = DoubleArray(NFFT)
+              private val hann = DoubleArray(WIN) { 0.5 - 0.5 * cos(2.0 * PI * it / (WIN - 1)) }
+              private val lpA = Biquad(sr, 320.0, 0.5412)
+              private val lpB = Biquad(sr, 320.0, 1.3066)
+              private var fastSum = 0.0
+              private var peakDb = FLOOR_PEAK
+              private var kickPeakDb = FLOOR_PEAK
+              private val out = FloatArray(Frames.POINTS)
+              private val raw = FloatArray(Frames.POINTS)
+              private var lvl = 0f
+              private val delay = FloatArray(32)       // fast values, held back to line up with the window centre
+              private val lag = Math.round(WIN / 2f / hop)
+              private var frameNo = 0
+
+              private class Biquad(sr: Int, f: Double, q: Double) {
+                  private val w = 2.0 * PI * f / sr
+                  private val al = sin(w) / (2.0 * q)
+                  private val a0 = 1.0 + al
+                  private val b0 = (1.0 - cos(w)) / 2.0 / a0
+                  private val a1 = -2.0 * cos(w) / a0
+                  private val a2 = (1.0 - al) / a0
+                  private var z1 = 0.0
+                  private var z2 = 0.0
+                  fun run(x: Double): Double {
+                      val y = b0 * x + z1
+                      z1 = 2.0 * b0 * x - a1 * y + z2
+                      z2 = b0 * x - a2 * y
+                      return y
+                  }
+              }
+
+              /** n = index of this input sample counted from the last position reset. */
+              fun feed(x: Double, n: Long, baseUs: Long) {
+                  val y = lpB.run(lpA.run(x))
+                  if (++decN < dec) return
+                  decN = 0
+                  ring[pos] = y.toFloat()
+                  pos = (pos + 1) % WIN
+                  count++
+                  fastSum += y * y
+                  if (++hopN < hop) return
+                  val fast = sqrt(fastSum / hopN)
+                  fastSum = 0.0
+                  hopN = 0
+                  analyze(fast, n, baseUs)
+              }
+
+              private fun analyze(fast: Double, n: Long, baseUs: Long) {
+                  for (i in 0 until NFFT) {
+                      re[i] = if (i < WIN) ring[(pos + i) % WIN] * hann[i] else 0.0
+                      im[i] = 0.0
+                  }
+                  fft(re, im)
+                  val lo = Cfg.lowHz.toDouble()
+                  val hi = max(lo + 10.0, Cfg.highHz.toDouble())
+                  var top = -120.0
+                  for (p in 0 until Frames.POINTS) {
+                      val f = lo + (hi - lo) * p / (Frames.POINTS - 1)
+                      val b = f * NFFT / fs
+                      val k = b.toInt().coerceIn(1, NFFT / 2 - 2)
+                      val t = b - k
+                      val m = mag(k) * (1 - t) + mag(k + 1) * t
+                      val db = 20.0 * log10(m * 4.0 / WIN + 1e-9)
+                      raw[p] = db.toFloat()
+                      if (db > top) top = db
+                  }
+                  // automatic gain: follow the loud parts, fall slowly (3 dB per second)
+                  peakDb = max(top, max(FLOOR_PEAK, peakDb - 0.03))
+                  val kickDb = 20.0 * log10(fast * 1.414 + 1e-9)
+                  kickPeakDb = max(kickDb, max(FLOOR_PEAK, kickPeakDb - 0.03))
+                  val k = ((kickDb - (kickPeakDb - 18.0 * Cfg.sens)) / (18.0 * Cfg.sens)).coerceIn(0.0, 1.0).toFloat()
+                  delay[frameNo % delay.size] = k
+                  val kc = if (frameNo >= lag) delay[(frameNo - lag) % delay.size] else 0f
+                  frameNo++
+                  lvl += (kc - lvl) * (if (kc > lvl) ATTACK else RELEASE)
+                  // the gate stops the long window from showing a hit before it happens
+                  val gate = min(1f, kc * 2f)
+                  val range = RANGE_DB * Cfg.sens
+                  for (p in 0 until Frames.POINTS) {
+                      val v = ((raw[p] - (peakDb - range)) / range).coerceIn(0.0, 1.0).toFloat() * gate
+                      out[p] += (v - out[p]) * (if (v > out[p]) ATTACK else RELEASE)
+                  }
+
+                  // both results now describe the window centre
+                  val centreUs = baseUs + (n - (WIN / 2).toLong() * dec) * 1_000_000L / sr
+                  val h = Frames.head
+                  val s = h % Frames.SIZE
+                  System.arraycopy(out, 0, Frames.spec[s], 0, Frames.POINTS)
+                  Frames.timeUs[s] = centreUs
+                  Frames.level[s] = lvl
+                  Frames.head = h + 1
+              }
+
+              private fun mag(k: Int) = sqrt(re[k] * re[k] + im[k] * im[k])
+
+              private fun fft(r: DoubleArray, m: DoubleArray) {
+                  val n = r.size
+                  var j = 0
+                  for (i in 1 until n) {
+                      var bit = n shr 1
+                      while (j and bit != 0) { j = j xor bit; bit = bit shr 1 }
+                      j = j or bit
+                      if (i < j) {
+                          val a = r[i]; r[i] = r[j]; r[j] = a
+                          val b = m[i]; m[i] = m[j]; m[j] = b
+                      }
+                  }
+                  var len = 2
+                  while (len <= n) {
+                      val ang = -2.0 * PI / len
+                      val wr = cos(ang)
+                      val wi = sin(ang)
+                      var i = 0
+                      while (i < n) {
+                          var cr = 1.0
+                          var ci = 0.0
+                          for (k in 0 until len / 2) {
+                              val a = i + k
+                              val b = a + len / 2
+                              val vr = r[b] * cr - m[b] * ci
+                              val vi = r[b] * ci + m[b] * cr
+                              r[b] = r[a] - vr; m[b] = m[a] - vi
+                              r[a] += vr; m[a] += vi
+                              val t = cr * wr - ci * wi
+                              ci = cr * wi + ci * wr
+                              cr = t
+                          }
+                          i += len
+                      }
+                      len = len shl 1
+                  }
+              }
+
+              companion object {
+                  const val WIN = 1024
+                  private const val NFFT = 2048
+                  private const val RANGE_DB = 20.0
+                  private const val FLOOR_PEAK = -36.0
+                  private const val ATTACK = 0.63f     // about 10 ms at 100 frames per second
+                  private const val RELEASE = 0.105f   // about 90 ms
+              }
+          }
+          KOTLIN_EOF
+
+          cat > app/src/main/java/com/grey/pulse/PlaybackService.kt << 'KOTLIN_EOF'
+          package com.grey.pulse
 
           import android.content.Context
           import android.content.Intent
@@ -738,8 +633,30 @@ jobs:
           import androidx.media3.exoplayer.ExoPlayer
           import androidx.media3.exoplayer.audio.AudioSink
           import androidx.media3.exoplayer.audio.DefaultAudioSink
+          import androidx.media3.exoplayer.audio.ForwardingAudioSink
           import androidx.media3.session.MediaSession
           import androidx.media3.session.MediaSessionService
+          import java.nio.ByteBuffer
+
+          @OptIn(UnstableApi::class)
+          class ClockSink(sink: AudioSink) : ForwardingAudioSink(sink) {
+              override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+                  Clock.inputUs = presentationTimeUs
+                  return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+              }
+
+              override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
+                  val pos = super.getCurrentPositionUs(sourceEnded)
+                  if (pos != AudioSink.CURRENT_POSITION_NOT_SET) Clock.set(pos)
+                  return pos
+              }
+
+              override fun flush() {
+                  Clock.clear()
+                  Frames.clear()
+                  super.flush()
+              }
+          }
 
           @OptIn(UnstableApi::class)
           class PlaybackService : MediaSessionService() {
@@ -754,10 +671,11 @@ jobs:
                           enableFloatOutput: Boolean,
                           enableAudioTrackPlaybackParams: Boolean
                       ): AudioSink {
-                          // our processor goes first: EQ + analysis for HTML visualizers
-                          return DefaultAudioSink.Builder(context)
+                          // EQ + bass analysis, plus the playback position for exact visual timing
+                          val sink = DefaultAudioSink.Builder(context)
                               .setAudioProcessors(arrayOf<AudioProcessor>(BusProcessor()))
                               .build()
+                          return ClockSink(sink)
                       }
                   }
                   val attrs = AudioAttributes.Builder()
@@ -791,364 +709,287 @@ jobs:
           }
           KOTLIN_EOF
 
-          cat > app/src/main/java/com/grey/pulsex/VizHost.kt << 'KOTLIN_EOF'
-          package com.grey.pulsex
+          cat > app/src/main/java/com/grey/pulse/Visualizer.kt << 'KOTLIN_EOF'
+          package com.grey.pulse
 
-          import android.annotation.SuppressLint
           import android.content.Context
-          import android.os.Handler
-          import android.os.Looper
-          import android.webkit.JavascriptInterface
-          import android.webkit.WebChromeClient
-          import android.webkit.WebView
-          import android.webkit.WebViewClient
-          import androidx.compose.foundation.background
-          import androidx.compose.foundation.layout.Box
-          import androidx.compose.foundation.layout.fillMaxSize
-          import androidx.compose.runtime.Composable
-          import androidx.compose.runtime.LaunchedEffect
-          import androidx.compose.runtime.getValue
-          import androidx.compose.runtime.remember
-          import androidx.compose.runtime.rememberUpdatedState
-          import androidx.compose.runtime.withFrameMillis
-          import androidx.compose.ui.Modifier
-          import androidx.compose.ui.graphics.Color
-          import androidx.compose.ui.viewinterop.AndroidView
-          import org.json.JSONObject
-          import java.io.File
-          import kotlin.math.roundToInt
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.LinearGradient
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RadialGradient
+          import android.graphics.Shader
+          import android.graphics.Typeface
+          import android.view.View
+          import kotlin.math.PI
+          import kotlin.math.cos
+          import kotlin.math.exp
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.pow
+          import kotlin.math.sin
+          import kotlin.math.sqrt
+          import kotlin.random.Random
 
-          val GreyBg = Color(0xFF2B2B30)
+          /** The Grey visualizer: sky, particles, five delayed bass flares and the centre disc, all in one view. */
+          class VisualizerView(ctx: Context) : View(ctx) {
 
-          const val HN = 720
-
-          class VizItem(val id: String, val name: String)
-
-          /** Saved visualizers: one .html file each in filesDir/viz. */
-          object VizStore {
-              private fun dir(ctx: Context): File {
-                  val d = File(ctx.filesDir, "viz")
-                  if (!d.exists()) d.mkdirs()
-                  return d
-              }
-
-              /** Name = <meta name="greypulse-name" content="...">, else <title>, else "Visualizer". */
-              fun parseName(html: String): String {
-                  val tag = Regex("<meta[^>]*greypulse-name[^>]*>", RegexOption.IGNORE_CASE).find(html)?.value
-                  if (tag != null) {
-                      val c = Regex("content\\s*=\\s*[\"']([^\"']*)[\"']", RegexOption.IGNORE_CASE)
-                          .find(tag)?.groupValues?.get(1)?.trim()
-                      if (!c.isNullOrEmpty()) return c.take(40)
+              var playing = false
+                  set(value) {
+                      field = value
+                      invalidate()
                   }
-                  val t = Regex("<title[^>]*>([^<]*)</title>", RegexOption.IGNORE_CASE)
-                      .find(html)?.groupValues?.get(1)?.trim()
-                  if (!t.isNullOrEmpty()) return t.take(40)
-                  return "Visualizer"
-              }
 
-              fun list(ctx: Context): List<VizItem> {
-                  val files = dir(ctx).listFiles { f -> f.isFile && f.name.endsWith(".html") } ?: return emptyList()
-                  return files.sortedByDescending { it.lastModified() }.map {
-                      val n = try { parseName(it.readText()) } catch (e: Exception) { "Visualizer" }
-                      VizItem(it.name, n)
-                  }
-              }
+              private class Layer(val fill: Int, val glow: Int, val smooth: Int)
 
-              fun read(ctx: Context, id: String): String? =
-                  try { File(dir(ctx), File(id).name).readText() } catch (e: Exception) { null }
-
-              /** Same name = replaces the old one (so you can update a visualizer). */
-              fun add(ctx: Context, html: String): VizItem {
-                  val name = parseName(html)
-                  val old = list(ctx).firstOrNull { it.name == name }
-                  val id = old?.id ?: ("v" + System.currentTimeMillis() + ".html")
-                  File(dir(ctx), id).writeText(html)
-                  return VizItem(id, name)
-              }
-
-              fun delete(ctx: Context, id: String) {
-                  try { File(dir(ctx), File(id).name).delete() } catch (e: Exception) { }
-              }
-
-              private const val SHIM = """<script>(function(){var N=window.GreyPulseNative;var G=window.GreyPulse={levels:[0,0,0,0,0,0,0,0,0,0,0,0],mid:0,bpm:0,playing:false,pos:0,dur:0,title:"",artist:"",onBeat:null,onTrack:null,play:function(){N.cmd("play",0)},pause:function(){N.cmd("pause",0)},toggle:function(){N.cmd("toggle",0)},next:function(){N.cmd("next",0)},prev:function(){N.cmd("prev",0)},seek:function(f){N.cmd("seek",f)},hideUi:function(){N.cmd("ui",0)},showUi:function(){N.cmd("ui",1)},_u:function(l,m,b,p,pos,dur){G.levels=l;G.mid=m;G.bpm=b;G.playing=p;G.pos=pos;G.dur=dur},_b:function(s,k){if(G.onBeat){try{G.onBeat(s,k)}catch(e){}}},_t:function(t,a){G.title=t;G.artist=a;if(G.onTrack){try{G.onTrack(t,a)}catch(e){}}}};})();</script>"""
-
-              /** Inject the GreyPulse object at the very start of <head> so page scripts can use it. */
-              fun wrap(html: String): String {
-                  val m = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)
-                  return if (m != null) {
-                      html.substring(0, m.range.last + 1) + SHIM + html.substring(m.range.last + 1)
-                  } else {
-                      SHIM + html
-                  }
-              }
-          }
-
-          class VizBridge(private val main: Handler, private val onCmd: (String, Float) -> Unit) {
-              @JavascriptInterface
-              fun cmd(name: String, v: Double) {
-                  main.post { onCmd(name, v.toFloat()) }
-              }
-          }
-
-          fun handleCmd(vm: PlayerVm, n: String, v: Float, ui: (Boolean) -> Unit) {
-              val c = vm.controller
-              when (n) {
-                  "play" -> c?.play()
-                  "pause" -> c?.pause()
-                  "toggle" -> vm.togglePlay()
-                  "next" -> vm.next()
-                  "prev" -> vm.prev()
-                  "seek" -> vm.seekFrac(v)
-                  "ui" -> ui(v > 0.5f)
-              }
-          }
-
-          @Composable
-          fun VizLayer(vm: PlayerVm, onUi: (Boolean) -> Unit) {
-              val html = vm.vizHtml
-              if (html == null) {
-                  Box(Modifier.fillMaxSize().background(GreyBg))
-              } else {
-                  VizWeb(vm, html, onUi)
-              }
-          }
-
-          @SuppressLint("SetJavaScriptEnabled")
-          @Composable
-          fun VizWeb(vm: PlayerVm, html: String, onUi: (Boolean) -> Unit) {
-              val ver = vm.vizVersion
-              val holder = remember { arrayOfNulls<WebView>(1) }
-              val ready = remember { booleanArrayOf(false) }
-              val uiCb by rememberUpdatedState(onUi)
-              val main = remember { Handler(Looper.getMainLooper()) }
-              // short history of audio frames so the Offset can replay them later (up to 5 s at 144 Hz)
-              val hT = remember { LongArray(HN) }
-              val hL = remember { FloatArray(HN * AudioBus.BANDS) }
-              val hM = remember { FloatArray(HN) }
-              val hB = remember { FloatArray(HN) }
-
-              // pushes audio data into the page every frame
-              LaunchedEffect(ver) {
-                  var lastHead = AudioBus.beatHead
-                  var sentTitle = ""
-                  var hHead = 0
-                  var hCount = 0
-                  while (true) {
-                      withFrameMillis { }
-                      val wv = holder[0] ?: continue
-                      if (!ready[0]) {
-                          sentTitle = ""
-                          lastHead = AudioBus.beatHead
-                          continue
-                      }
-                      val now = System.nanoTime()
-                      val fresh = vm.isPlaying && (now - AudioBus.lastUpdateNs) < 250_000_000L
-
-                      // store this frame, then send the frame from (now - offset)
-                      val nb = AudioBus.BANDS
-                      val w = hHead
-                      hT[w] = now
-                      for (i in 0 until nb) hL[w * nb + i] = if (fresh) AudioBus.levels[i] else 0f
-                      hM[w] = if (fresh) AudioBus.mid else 0f
-                      hB[w] = if (fresh) AudioBus.bpm else 0f
-                      hHead = (hHead + 1) % HN
-                      if (hCount < HN) hCount++
-                      val tot = vm.totalMs
-                      val off = if (tot < 0) -tot else 0   // negative total = visuals later
-                      var r = w
-                      if (off > 0) {
-                          val target = now - off * 1_000_000L
-                          r = -1
-                          var k = w
-                          var cnt = 0
-                          while (cnt < hCount) {
-                              if (hT[k] <= target) { r = k; break }
-                              k = (k - 1 + HN) % HN
-                              cnt++
-                          }
-                      }
-
-                      val sb = StringBuilder(220)
-                      sb.append("window.GreyPulse&&GreyPulse._u([")
-                      for (i in 0 until nb) {
-                          if (i > 0) sb.append(',')
-                          val lv = if (r >= 0) hL[r * nb + i] else 0f
-                          sb.append((lv * 1000f).roundToInt() / 1000f)
-                      }
-                      sb.append("],")
-                      sb.append(((if (r >= 0) hM[r] else 0f) * 1000f).roundToInt() / 1000f)
-                      sb.append(',')
-                      sb.append(if (r >= 0) hB[r].roundToInt() else 0)
-                      sb.append(',')
-                      sb.append(if (vm.isPlaying) "true" else "false")
-                      sb.append(',').append(vm.posMs).append(',').append(vm.durMs).append(')')
-                      wv.evaluateJavascript(sb.toString(), null)
-
-                      val tk = vm.title + "|" + vm.artist
-                      if (tk != sentTitle) {
-                          sentTitle = tk
-                          wv.evaluateJavascript(
-                              "window.GreyPulse&&GreyPulse._t(" + JSONObject.quote(vm.title) + "," +
-                                  JSONObject.quote(vm.artist) + ")", null
-                          )
-                      }
-
-                      val head = AudioBus.beatHead
-                      if (head != lastHead) {
-                          var i = maxOf(lastHead, head - AudioBus.QN)
-                          while (i < head) {
-                              val k = i % AudioBus.QN
-                              val bns = AudioBus.beatNs[k]
-                              if (now - bns < 1_500_000_000L) {
-                                  val js = "window.GreyPulse&&GreyPulse._b(" + AudioBus.beatStr[k] + "," +
-                                      AudioBus.beatKind[k] + ")"
-                                  val wait = ((bns + (if (vm.totalMs < 0) -vm.totalMs else 0) * 1_000_000L - now) / 1_000_000L).coerceAtLeast(0L)
-                                  main.postDelayed({ wv.evaluateJavascript(js, null) }, wait)
-                              }
-                              i++
-                          }
-                          lastHead = head
-                      }
-                  }
-              }
-
-              AndroidView(
-                  modifier = Modifier.fillMaxSize(),
-                  factory = { c ->
-                      WebView(c).apply {
-                          setBackgroundColor(android.graphics.Color.BLACK)
-                          settings.javaScriptEnabled = true
-                          settings.domStorageEnabled = true
-                          settings.mediaPlaybackRequiresUserGesture = false
-                          settings.allowFileAccess = false
-                          settings.allowContentAccess = false
-                          webChromeClient = WebChromeClient()
-                          webViewClient = object : WebViewClient() {
-                              override fun onPageFinished(view: WebView?, url: String?) {
-                                  ready[0] = true
-                              }
-                          }
-                          addJavascriptInterface(
-                              VizBridge(main) { n, v -> handleCmd(vm, n, v, uiCb) },
-                              "GreyPulseNative"
-                          )
-                          holder[0] = this
-                      }
-                  },
-                  update = { wv ->
-                      if (wv.tag != ver) {
-                          wv.tag = ver
-                          ready[0] = false
-                          wv.loadDataWithBaseURL("https://greypulse.app/", VizStore.wrap(html), "text/html", "utf-8", null)
-                      }
-                  },
-                  onRelease = { wv ->
-                      holder[0] = null
-                      wv.removeJavascriptInterface("GreyPulseNative")
-                      wv.destroy()
-                  }
+              // front to back
+              private val layers = arrayOf(
+                  Layer(0xFF0A0A0B.toInt(), 0, 0),
+                  Layer(0xFFF4F4F6.toInt(), 0xFFFFFF, 1),
+                  Layer(0xFF101012.toInt(), 0x000000, 1),
+                  Layer(0xFFB9B9C2.toInt(), 0xE8E8F0, 2),
+                  Layer(0xFF55555D.toInt(), 0x8A8A94, 3)
               )
+
+              private val shapes = Array(5) { FloatArray(Frames.POINTS) }
+              private val tmp = FloatArray(Frames.POINTS)
+              private val px = FloatArray(Frames.POINTS)
+              private val py = FloatArray(Frames.POINTS)
+              private val path = Path()
+              private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeJoin = Paint.Join.ROUND
+              }
+              private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+              private val bgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+              private var bg: Bitmap? = null
+              private var pad = 0f
+
+              private val rnd = Random(7)
+              private class Dot(var a: Float, var r: Float, var s: Float)
+              private val dots = Array(400) { Dot(rnd.nextFloat() * TAU, rnd.nextFloat(), 0.4f + rnd.nextFloat()) }
+              private val inner = Array(60) { Dot(rnd.nextFloat() * TAU, sqrt(rnd.nextFloat()) * 0.9f, 0.6f + rnd.nextFloat() * 2f) }
+
+              private var lastNs = 0L
+              private var level = 0f
+              private var shakeT = 0f
+
+              override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                  if (w <= 0 || h <= 0) return
+                  pad = w * 0.045f
+                  bg?.recycle()
+                  bg = makeSky((w + pad * 2).toInt(), (h + pad * 2).toInt())
+              }
+
+              private fun makeSky(w: Int, h: Int): Bitmap {
+                  // half resolution is enough for soft clouds and saves memory
+                  val bw = max(1, w / 2)
+                  val bh = max(1, h / 2)
+                  val b = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                  val c = Canvas(b)
+                  val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                  val r = Random(11)
+                  p.shader = LinearGradient(
+                      0f, 0f, 0f, bh.toFloat(),
+                      intArrayOf(0xFF1C1C20.toInt(), 0xFF66666E.toInt(), 0xFF0E0E10.toInt()),
+                      floatArrayOf(0f, 0.57f, 1f), Shader.TileMode.CLAMP
+                  )
+                  c.drawRect(0f, 0f, bw.toFloat(), bh.toFloat(), p)
+                  for (i in 0 until 70) {
+                      val x = r.nextFloat() * bw
+                      val y = bh * (0.18f + r.nextFloat() * 0.45f)
+                      val rad = bw * (0.06f + r.nextFloat() * 0.18f)
+                      val v = if (i % 2 == 1) 190 else 40
+                      p.shader = RadialGradient(x, y, rad, Color.argb(42, v, v, v + 6), Color.argb(0, v, v, v + 6), Shader.TileMode.CLAMP)
+                      c.drawCircle(x, y, rad, p)
+                  }
+                  p.shader = null
+                  val ranges = arrayOf(
+                      Triple(0xFF46464E.toInt(), 0.71f, 0.135f),
+                      Triple(0xFF2A2A30.toInt(), 0.78f, 0.115f),
+                      Triple(0xFF141417.toInt(), 0.875f, 0.095f)
+                  )
+                  for ((col, base, amp) in ranges) {
+                      val m = Path()
+                      m.moveTo(0f, bh.toFloat())
+                      for (i in 0..26) {
+                          val up = if (i % 2 == 1) 1f else 0.35f
+                          m.lineTo(i * bw / 26f, bh * (base - r.nextFloat() * amp * up))
+                      }
+                      m.lineTo(bw.toFloat(), bh.toFloat())
+                      m.close()
+                      p.color = col
+                      c.drawPath(m, p)
+                  }
+                  return b
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  if (w <= 0f || h <= 0f) return
+                  val now = System.nanoTime()
+                  val dt = if (lastNs == 0L) 0.016f else min(0.05f, (now - lastNs) / 1e9f)
+                  lastNs = now
+
+                  // what is coming out of the speaker right now
+                  val heard = if (playing) Clock.nowUs(now) else Long.MIN_VALUE
+                  val fall = exp(-dt / 0.12f)
+                  var targetLevel = 0f
+                  var live = false
+                  for (l in 0 until 5) {
+                      val t = if (heard == Long.MIN_VALUE) -1L else heard + Cfg.syncMs * 1000L - l * Cfg.tailMs * 1000L
+                      val k = if (heard == Long.MIN_VALUE) -1 else Frames.find(t)
+                      val s = shapes[l]
+                      if (k >= 0) {
+                          System.arraycopy(Frames.spec[k], 0, s, 0, s.size)
+                          if (l == 0) targetLevel = Frames.level[k]
+                          live = true
+                      } else {
+                          for (i in s.indices) {
+                              s[i] *= fall
+                              if (s[i] > 0.002f) live = true
+                          }
+                      }
+                  }
+                  // js.nation style curve: quick to open up, flattens near the top
+                  val n = targetLevel.coerceIn(0f, 1f)
+                  val curved = max(0f, 5f * (1.2f * n - n.pow(1.2f))).pow(0.8f)
+                  level = if (playing) curved else level * fall
+                  shakeT += level * dt * 26f
+
+                  val move = level * w * 0.014f * Cfg.shake
+                  val sx = sin(shakeT * 1.3f) * move
+                  val sy = cos(shakeT) * move
+
+                  bg?.let {
+                      canvas.save()
+                      canvas.translate(-pad + sx * 0.4f, -pad + sy * 0.4f)
+                      canvas.scale((w + pad * 2) / it.width, (h + pad * 2) / it.height)
+                      canvas.drawBitmap(it, 0f, 0f, bgPaint)
+                      canvas.restore()
+                  }
+
+                  canvas.save()
+                  canvas.translate(w / 2f + sx, h * 0.45f + sy)
+                  val unit = w / 720f
+                  val radius = (150f + 34f * level) * unit
+
+                  // particles flying out from behind the centre, faster on bass
+                  val count = Cfg.particles.coerceIn(0, dots.size)
+                  val speed = if (playing) 0.035f + 1.2f * level * level else 0.012f
+                  fill.color = Color.WHITE
+                  for (i in 0 until count) {
+                      val d = dots[i]
+                      d.r += dt * d.s * speed
+                      if (d.r > 1f) {
+                          d.r = 0f
+                          d.a = rnd.nextFloat() * TAU
+                      }
+                      val rr = radius + d.r * d.r * 760f * unit
+                      fill.alpha = (min(0.85f, d.r * 1.4f) * 255).toInt()
+                      canvas.drawCircle(cos(d.a) * rr, sin(d.a) * rr, (0.8f + d.r * 2.8f) * unit, fill)
+                  }
+
+                  for (l in 4 downTo 0) drawLayer(canvas, l, radius, unit)
+
+                  // centre disc, ring, dots and name
+                  fill.color = 0xFF050506.toInt()
+                  canvas.drawCircle(0f, 0f, radius, fill)
+                  line.color = Color.WHITE
+                  for ((wd, a) in GLOW) {
+                      line.strokeWidth = (6f + wd) * unit
+                      line.alpha = a
+                      canvas.drawCircle(0f, 0f, radius, line)
+                  }
+                  line.strokeWidth = 6f * unit
+                  line.alpha = 255
+                  canvas.drawCircle(0f, 0f, radius, line)
+                  fill.color = Color.WHITE
+                  fill.alpha = 140
+                  for (d in inner) {
+                      if (playing) d.a += dt * (0.05f + level * 0.3f)
+                      canvas.drawCircle(cos(d.a) * d.r * radius, sin(d.a) * d.r * radius, d.s * unit, fill)
+                  }
+                  text.color = Color.WHITE
+                  text.typeface = Typeface.DEFAULT_BOLD
+                  text.textSize = radius * 0.42f
+                  text.letterSpacing = 0.02f
+                  canvas.drawText("GREY", 0f, -radius * 0.02f, text)
+                  text.color = 0xFFA1A1AA.toInt()
+                  text.typeface = Typeface.DEFAULT
+                  text.textSize = radius * 0.22f
+                  text.letterSpacing = 0.45f
+                  canvas.drawText("PULSE", radius * 0.05f, radius * 0.34f, text)
+                  canvas.restore()
+
+                  if (playing || live || level > 0.002f) postInvalidateOnAnimation() else lastNs = 0L
+              }
+
+              private fun drawLayer(canvas: Canvas, l: Int, radius: Float, unit: Float) {
+                  val look = layers[l]
+                  val src = shapes[l]
+                  val m = look.smooth
+                  val last = Frames.POINTS - 1
+                  for (i in 0..last) {
+                      if (m == 0) {
+                          tmp[i] = src[i]
+                      } else {
+                          var sum = 0f
+                          var den = 0
+                          for (j in -m..m) {
+                              val wt = m + 1 - kotlin.math.abs(j)
+                              sum += src[(i + j).coerceIn(0, last)] * wt
+                              den += wt
+                          }
+                          tmp[i] = sum / den
+                      }
+                  }
+                  val reach = (105f + l * 24f) * Cfg.height
+                  for (i in 0..last) {
+                      val a = (-PI / 2 + PI * i / last).toFloat()
+                      val r = radius + (2f + l * 3f + tmp[i].pow(Cfg.point) * reach) * unit
+                      px[i] = cos(a) * r
+                      py[i] = sin(a) * r
+                  }
+                  path.rewind()
+                  // right half from top to bottom, then the mirrored left half back up
+                  path.moveTo(0f, py[0])
+                  path.lineTo(px[0], py[0])
+                  for (i in 1 until last) path.quadTo(px[i], py[i], (px[i] + px[i + 1]) / 2f, (py[i] + py[i + 1]) / 2f)
+                  path.lineTo(px[last], py[last])
+                  path.lineTo(-px[last], py[last])
+                  for (i in last - 1 downTo 1) path.quadTo(-px[i], py[i], -(px[i] + px[i - 1]) / 2f, (py[i] + py[i - 1]) / 2f)
+                  path.lineTo(-px[0], py[0])
+                  path.close()
+
+                  // soft glow made of wide faint outlines (much cheaper than a blur)
+                  if (l > 0) {
+                      line.color = Color.rgb(Color.red(look.glow), Color.green(look.glow), Color.blue(look.glow))
+                      for ((wd, a) in GLOW) {
+                          line.strokeWidth = wd * unit
+                          line.alpha = a
+                          canvas.drawPath(path, line)
+                      }
+                  }
+                  fill.color = look.fill
+                  canvas.drawPath(path, fill)
+              }
+
+              companion object {
+                  private const val TAU = 6.2831855f
+                  private val GLOW = listOf(34f to 18, 20f to 32, 9f to 60)
+              }
           }
-
-          const val GUIDE = """GREYPULSE VISUALIZER GUIDE
-          (Give this whole text to any AI, then describe the visualizer you want.)
-
-          INSTRUCTION TO THE AI (read first)
-          After reading this guide, reply with ONLY the two words: Got it
-          Do NOT write any code yet. Wait until the user describes the visualizer they want, then build it following every rule below.
-
-          WHAT THIS IS
-          GreyPulse is a music player app. A visualizer is ONE self-contained HTML file (HTML + CSS + JavaScript, all inline). The app shows it full screen behind the player and feeds it live audio data every frame. The app already has ALL the music player features, so the visualizer does ONLY visualization.
-
-          RULES FOR THE FILE
-          (These rules are DEFAULTS, not hard limits. If the user explicitly asks for something that goes against one of them, for example "add a gesture for next song", a title, a button, or a different circle size, do what the user asks. Without such an instruction, follow the rules.)
-          1. Reply with ONE complete HTML file only, in a single code block.
-          2. Everything inline in that one file. No external files. No libraries unless the user asks (a CDN script only works with internet).
-          3. NAME (required): inside <head> put this line with a short name (2 to 4 words):
-             <meta name="greypulse-name" content="Neon Rings">
-             The app reads it to name the visualizer in its list. If it is missing the app uses <title>, then "Visualizer". Using the same name again replaces the old one (that is how you update a visualizer).
-          4. Full screen on a portrait phone: html, body {margin:0; height:100%; overflow:hidden; background:#000}. Use a canvas sized to innerWidth/innerHeight, handle resize and devicePixelRatio.
-          5. Touch only (no mouse or keyboard). Use pointer or touch events and touch-action:none on interactive things. Buttons and sliders must be big (at least 44px).
-          6. Must be smooth on a phone: use requestAnimationFrame and avoid heavy allocations per frame.
-          7. Must not crash when GreyPulse is missing (testing in a normal browser):
-             var G = window.GreyPulse || {levels:[],mid:0,bpm:0,playing:false,pos:0,dur:0,title:"",artist:""};
-          8. VISUALIZATION ONLY (by default). The app already has the song name and artist, seekbar, time, play/pause/next/prev buttons, and everything else a player needs. Do not draw or add any of these, do not add gestures for next, prev, pause, seek, volume, etc., and do not show the song title, unless the user explicitly asks. Only the visual itself.
-          9. SETTINGS WINDOW (add it whenever the visualizer has anything configurable: colors, sizes, speeds, sensitivity, counts, on/off options):
-             - Open it by touch and HOLD for 3 seconds on the visualizer (cancel the hold if the finger moves more than 10px or lifts early). No visible settings button.
-             - It is a pop-up window with toggles, sliders, color pickers, etc. (big touch targets, at least 44px). A Close button inside it, tapping outside it also closes it, holding 3 seconds again toggles it.
-             - SAFE AREA: the app's own buttons cover the top and bottom of the screen. The window must stay between them: its top edge at least 120px from the top of the page, its bottom edge at least 290px from the bottom of the page. Use  position:fixed; top:120px; left:4%; width:92%; max-height:calc(100vh - 410px); overflow-y:auto;  and size it smaller if it has few options. It must never go over the top bar or the bottom controls, on any screen size.
-             - Save the settings in localStorage (inside try/catch) and restore them on load.
-             - The visualizer keeps running behind the window.
-          10. CIRCLE VISUALIZERS: if the visual is a circle (just the circle), use a CONSTANT size defined at the top of the script and used everywhere:
-             var CIRCLE_RADIUS = 110;   // CSS px. Default: 110 (220px wide). Audio reactions add or subtract a small amount around it (at most about +40px), they never change the base size.
-             (Fixed circle size is the default. If the user asks for a different size or a size that changes, do that.)
-             Center it in the safe area: cx = innerWidth/2, cy = (120 + (innerHeight - 290)) / 2. Keep the biggest possible size (CIRCLE_RADIUS plus reaction) inside the safe area. If the user asks for another size, only change this constant. If there is a settings window, give it a Size slider that changes CIRCLE_RADIUS (range 60 to 160).
-
-          11. NO DELAY / OFFSET / SYNC CODE. The app has its own Offset setting (menu > Offset, two sliders, each -5000 to +5000 ms, 0 = off, negative = visuals later, positive = visuals earlier) that shifts the timing of ALL the data below (levels, mid, bpm and beats) against the sound. The visualizer must NOT handle this: no delay, latency, offset or sync slider, no setTimeout delays, no buffering or replaying of levels. React instantly to the data as it arrives.
-
-          AUDIO DATA (global object GreyPulse, updated every frame, just read it inside your requestAnimationFrame loop)
-          GreyPulse.levels  array of 12 numbers 0..1 = bass spectrum. Index 0 = 16 Hz ... index 11 = 60 Hz.
-          GreyPulse.mid     number 0..1 = loudness of 1 kHz to 4 kHz.
-          GreyPulse.bpm     estimated tempo (0 when unknown).
-          GreyPulse.playing true or false.
-          GreyPulse.pos / GreyPulse.dur   position and duration of the song in milliseconds.
-          GreyPulse.title / GreyPulse.artist   strings.
-          The values are raw. Smooth them yourself (fast attack, slow decay) and apply your own gain.
-
-          CALLBACKS (assign a function)
-          GreyPulse.onBeat = function(strength, kind){}   strength 0.3 to 1. kind: 0 = beat, 1 = start of a bar, 2 = every 8th bar. Good for pops, flashes, particle kicks.
-          GreyPulse.onTrack = function(title, artist){}   called when the song changes.
-
-          CONTROLS (they exist, but DO NOT use them unless the user explicitly asks for one: the app already has every player control)
-          GreyPulse.toggle()  play or pause      GreyPulse.play()    GreyPulse.pause()
-          GreyPulse.next()    GreyPulse.prev()
-          GreyPulse.seek(f)   f = 0..1 position in the song
-          GreyPulse.hideUi()  hides the app's own top bar and bottom controls. Then your page gets every touch and must draw its own controls. The user can press the phone Back button to bring the app controls back.
-          GreyPulse.showUi()  shows them again.
-
-          TIPS
-          - Configurable things go in the hold-3-seconds settings window (rule 9), never in always-visible buttons.
-          - While the app buttons are visible the page only receives touches in the empty middle area between the top bar and bottom controls, which is exactly the safe area from rule 9.
-          - Do not call hideUi() unless the user asks.
-          - Keep colors high contrast on a dark background unless asked otherwise.
-
-          MINIMAL COMPLETE EXAMPLE
-          <!DOCTYPE html>
-          <html><head>
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-          <meta name="greypulse-name" content="Simple Bars">
-          <title>Simple Bars</title>
-          <style>html,body{margin:0;height:100%;overflow:hidden;background:#000}canvas{display:block}</style>
-          </head><body><canvas id="c"></canvas>
-          <script>
-          var G = window.GreyPulse || {levels:[],mid:0,playing:false};
-          var cv = document.getElementById("c"), cx = cv.getContext("2d"), W, H, sm = [], pop = 0;
-          function fit(){var d=window.devicePixelRatio||1;W=innerWidth;H=innerHeight;cv.width=W*d;cv.height=H*d;cx.setTransform(d,0,0,d,0,0);}
-          addEventListener("resize",fit);fit();
-          G.onBeat = function(s,k){pop=Math.max(pop,s);};
-          function draw(){
-            cx.fillStyle="#000";cx.fillRect(0,0,W,H);
-            var L=G.levels,n=12,bw=W/n;
-            for(var i=0;i<n;i++){
-              var v=L[i]||0,p=sm[i]||0;
-              sm[i]=p+(v-p)*(v>p?0.6:0.1);
-              var h=sm[i]*H*0.5*(1+pop*0.3);
-              cx.fillStyle="#fff";cx.fillRect(i*bw+4,H/2-h/2,bw-8,Math.max(h,2));
-            }
-            pop*=0.9;requestAnimationFrame(draw);
-          }
-          draw();
-          </script></body></html>
-          """
           KOTLIN_EOF
 
-          cat > app/src/main/java/com/grey/pulsex/MainActivity.kt << 'KOTLIN_EOF'
-          package com.grey.pulsex
+          cat > app/src/main/java/com/grey/pulse/MainActivity.kt << 'KOTLIN_EOF'
+          package com.grey.pulse
 
           import android.Manifest
-          import android.content.ClipData
-          import android.content.ClipboardManager
           import android.content.ComponentName
           import android.content.Context
           import android.content.pm.PackageManager
@@ -1199,13 +1040,11 @@ jobs:
           import androidx.compose.foundation.lazy.LazyColumn
           import androidx.compose.foundation.lazy.items
           import androidx.compose.foundation.lazy.itemsIndexed
-          import androidx.compose.foundation.rememberScrollState
           import androidx.compose.foundation.shape.CircleShape
           import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.foundation.text.BasicTextField
           import androidx.compose.foundation.text.KeyboardActions
           import androidx.compose.foundation.text.KeyboardOptions
-          import androidx.compose.foundation.verticalScroll
           import androidx.compose.material3.MaterialTheme
           import androidx.compose.material3.Text
           import androidx.compose.material3.darkColorScheme
@@ -1237,7 +1076,6 @@ jobs:
           import androidx.compose.ui.layout.onSizeChanged
           import androidx.compose.ui.platform.LocalContext
           import androidx.compose.ui.text.TextStyle
-          import androidx.compose.ui.text.font.FontFamily
           import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.text.input.ImeAction
           import androidx.compose.ui.text.input.KeyboardType
@@ -1247,6 +1085,10 @@ jobs:
           import androidx.compose.ui.unit.IntOffset
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
+          import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.runtime.key
           import androidx.core.content.ContextCompat
           import androidx.media3.common.C
           import androidx.media3.common.MediaItem
@@ -1263,7 +1105,7 @@ jobs:
 
           // ---------------------------------------------------------------- colors
           private val CText = Color(0xFFF5F5F7)
-          private val CDim = Color(0xFF9A9AA4)
+          private val CDim = Color(0xFF8F8F99)
           private val CSurf2 = Color(0xFF33333A)
           private val CSurf3 = Color(0xFF44444C)
           private val CHeart = Color(0xFFFF6B81)
@@ -1289,7 +1131,7 @@ jobs:
           // ---------------------------------------------------------------- data
           data class Track(val id: Long, val title: String, val artist: String, val durMs: Long, val uri: Uri)
 
-          enum class Panel { None, List, Menu, Eq, VizList, VizAdd, Guide, Offset }
+          enum class Panel { None, List, Menu, Eq, Viz }
 
           fun scanTracks(ctx: Context): List<Track> {
               val list = ArrayList<Track>()
@@ -1329,7 +1171,7 @@ jobs:
           class PlayerVm(val app: Context, val scope: CoroutineScope) {
               var tracks by mutableStateOf(listOf<Track>())
               var nowId by mutableStateOf("")
-              var title by mutableStateOf("GreyPulseX")
+              var title by mutableStateOf("GreyPulse")
               var artist by mutableStateOf("Menu > Scan Files to find songs")
               var isPlaying by mutableStateOf(false)
               var hasQueue by mutableStateOf(false)
@@ -1337,84 +1179,26 @@ jobs:
               var durMs by mutableLongStateOf(0L)
               var eqOn by mutableStateOf(false)
               var eqBands by mutableStateOf(listOf<EqBand>())
-              var vizList by mutableStateOf(listOf<VizItem>())
-              var vizSel by mutableStateOf("")
-              var vizHtml by mutableStateOf<String?>(null)
-              var vizVersion by mutableStateOf(0)
-              var syncMs by mutableStateOf(0)     // slider 1: wired / base sync, -5000 (visuals later) .. +5000 (earlier)
-              var btMs by mutableStateOf(0)       // slider 2: Bluetooth / wireless extra, same range
-              val totalMs: Int get() = (syncMs + btMs).coerceIn(-5000, 5000)
               var controller: MediaController? = null
 
-              private val prefs = app.getSharedPreferences("pulsex", Context.MODE_PRIVATE)
+              private val prefs = app.getSharedPreferences("pulse", Context.MODE_PRIVATE)
 
               private val listener = object : Player.Listener {
                   override fun onEvents(player: Player, events: Player.Events) {
                       sync()
                   }
-
-                  override fun onPositionDiscontinuity(
-                      oldPosition: Player.PositionInfo,
-                      newPosition: Player.PositionInfo,
-                      reason: Int
-                  ) {
-                      // seek / skip: drop the audio delay tail (a normal song change keeps it)
-                      if (reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION) AudioBus.flushDelay = true
-                  }
               }
 
               init {
-                  syncMs = prefs.getInt("offset_ms", 0).coerceIn(-5000, 5000)
-                  btMs = prefs.getInt("offset_bt_ms", 0).coerceIn(-5000, 5000)
-                  applyOffset()
                   loadEq()
-                  loadViz()
+                  Cfg.load(prefs)
               }
 
-              /** total < 0: the visuals wait. total > 0: the music is delayed so the visuals lead. */
-              private fun applyOffset() {
-                  val t = totalMs
-                  AudioBus.audioDelayMs = if (t > 0) t else 0
-              }
+              fun saveViz() = Cfg.save(prefs)
 
-              fun setSync(v: Int) {
-                  syncMs = v.coerceIn(-5000, 5000)
-                  applyOffset()
-                  prefs.edit().putInt("offset_ms", syncMs).apply()
-              }
-
-              fun setBt(v: Int) {
-                  btMs = v.coerceIn(-5000, 5000)
-                  applyOffset()
-                  prefs.edit().putInt("offset_bt_ms", btMs).apply()
-              }
-
-              // ---- visualizers
-              private fun loadViz() {
-                  vizList = VizStore.list(app)
-                  val s = prefs.getString("viz_sel", "") ?: ""
-                  applyViz(if (vizList.any { it.id == s }) s else "")
-              }
-
-              fun applyViz(id: String) {
-                  vizSel = id
-                  prefs.edit().putString("viz_sel", id).apply()
-                  vizHtml = if (id.isEmpty()) null else VizStore.read(app, id)
-                  vizVersion++
-                  AudioBus.analyzeOn = vizHtml != null
-              }
-
-              fun addViz(html: String): VizItem {
-                  val item = VizStore.add(app, html)
-                  vizList = VizStore.list(app)
-                  if (item.id == vizSel) applyViz(item.id)
-                  return item
-              }
-
-              fun removeViz(id: String) {
-                  VizStore.delete(app, id)
-                  vizList = VizStore.list(app)
-                  if (vizSel == id) applyViz("")
+              fun resetViz() {
+                  Cfg.reset()
+                  saveViz()
               }
 
               fun attach(c: MediaController) {
@@ -1511,7 +1295,7 @@ jobs:
               fun seekFrac(f: Float) {
                   val c = controller ?: return
                   if (durMs <= 0) return
-                  val p = (f.coerceIn(0f, 1f) * durMs).toLong()
+                  val p = (f * durMs).toLong()
                   c.seekTo(p)
                   posMs = p
               }
@@ -1534,14 +1318,9 @@ jobs:
                   }
               }
 
-              // ---- equalizer persistence (first run = default bands, all flat; you can delete any)
+              // ---- equalizer persistence
               private fun loadEq() {
                   eqOn = prefs.getBoolean("on", false)
-                  if (!prefs.contains("bands")) {
-                      eqBands = listOf(33, 60, 150, 230, 910, 3600, 14000, 16000, 20000).map { EqBand(it, 0) }
-                      pushEq()
-                      return
-                  }
                   val s = prefs.getString("bands", "") ?: ""
                   eqBands = s.split(",").mapNotNull { p ->
                       val kv = p.split(":")
@@ -1637,17 +1416,6 @@ jobs:
           }
 
           @Composable
-          fun IconOffset() = Ico(20.dp) {
-              drawCircle(Color.White, 9f, Offset(12f, 12f), style = androidx.compose.ui.graphics.drawscope.Stroke(2f))
-              ln(Color.White, 12f, 12f, 12f, 6.5f, 2f); ln(Color.White, 12f, 12f, 16f, 14f, 2f)
-          }
-
-          @Composable
-          fun IconAddViz() = Ico(20.dp) {
-              ln(Color.White, 12f, 4f, 12f, 20f, 2.2f); ln(Color.White, 4f, 12f, 20f, 12f, 2.2f)
-          }
-
-          @Composable
           fun IconScan() = Ico(20.dp) {
               val c = Color.White
               ln(c, 3f, 7f, 3f, 3f, 2f); ln(c, 3f, 3f, 7f, 3f, 2f)
@@ -1700,34 +1468,6 @@ jobs:
               }
           }
 
-          @Composable
-          fun PillBtn(
-              text: String,
-              modifier: Modifier = Modifier,
-              enabled: Boolean = true,
-              primary: Boolean = false,
-              onClick: () -> Unit
-          ) {
-              Box(
-                  modifier
-                      .height(40.dp)
-                      .alpha(if (enabled) 1f else 0.35f)
-                      .clip(RoundedCornerShape(12.dp))
-                      .background(
-                          if (primary) Brush.linearGradient(listOf(Color(0xFFF7F7FA), Color(0xFFC9C9D2)))
-                          else SolidColor(Color(0x14FFFFFF))
-                      )
-                      .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, enabled = enabled, onClick = onClick)
-                      .padding(horizontal = 14.dp),
-                  contentAlignment = Alignment.Center
-              ) {
-                  Text(
-                      text, color = if (primary) Color(0xFF0E0E10) else Color.White,
-                      fontSize = 13.sp, fontWeight = FontWeight.Bold
-                  )
-              }
-          }
-
           // ---------------------------------------------------------------- root
           @Composable
           fun PulseApp() {
@@ -1736,8 +1476,6 @@ jobs:
               val vm = remember { PlayerVm(ctx.applicationContext, scope) }
               var panel by remember { mutableStateOf(Panel.None) }
               var pendingDelete by remember { mutableStateOf<Int?>(null) }
-              var pendingViz by remember { mutableStateOf<String?>(null) }
-              var uiVisible by remember { mutableStateOf(true) }
               val manualScan = remember { booleanArrayOf(false) }
 
               val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -1756,14 +1494,6 @@ jobs:
                       manualScan[0] = false
                   } else {
                       permLauncher.launch(need.toTypedArray())
-                  }
-              }
-
-              fun back() {
-                  panel = when (panel) {
-                      Panel.Guide -> Panel.VizAdd
-                      Panel.VizAdd, Panel.VizList, Panel.Eq, Panel.Offset -> Panel.Menu
-                      else -> Panel.None
                   }
               }
 
@@ -1791,78 +1521,57 @@ jobs:
                   }
               }
 
-              BackHandler(enabled = panel != Panel.None) { back() }
-              // registered last = wins: Back brings the app controls back after a visualizer hid them
-              BackHandler(enabled = !uiVisible) { uiVisible = true }
+              BackHandler(enabled = panel != Panel.None) { panel = Panel.None }
 
-              Box(Modifier.fillMaxSize().background(GreyBg)) {
-                  VizLayer(vm) { uiVisible = it; if (!it) panel = Panel.None }
+              Box(
+                  Modifier
+                      .fillMaxSize()
+                      .background(Brush.verticalGradient(listOf(Color(0xFF18181B), Color(0xFF0E0E10))))
+              ) {
+                  AndroidView(
+                      factory = { VisualizerView(it) },
+                      update = { it.playing = vm.isPlaying },
+                      modifier = Modifier.fillMaxSize()
+                  )
 
-                  if (uiVisible) {
-                      Column(Modifier.fillMaxSize()) {
-                          TopBar(
-                              vm = vm,
-                              panel = panel,
-                              onLeft = { if (panel == Panel.None) panel = Panel.List else back() },
-                              onRight = { panel = Panel.Menu }
-                          )
-                          Box(Modifier.weight(1f).fillMaxWidth()) {
-                              Overlay(panel == Panel.List) {
-                                  ListPanel(vm) { panel = Panel.None }
-                              }
-                              Overlay(panel == Panel.Menu) {
-                                  MenuPanel(
-                                      onEq = { panel = Panel.Eq },
-                                      onVizAdd = { panel = Panel.VizAdd },
-                                      onVizList = { panel = Panel.VizList },
-                                      onOffset = { panel = Panel.Offset },
-                                      onScan = { panel = Panel.None; requestAndScan(true) }
-                                  )
-                              }
-                              Overlay(panel == Panel.VizList) {
-                                  VizListPanel(vm, onPicked = { panel = Panel.None }, askDelete = { id -> pendingViz = id })
-                              }
-                              Overlay(panel == Panel.VizAdd) {
-                                  VizAddPanel(vm, onGuide = { panel = Panel.Guide }, onDone = { panel = Panel.VizList })
-                              }
-                              Overlay(panel == Panel.Guide) {
-                                  GuidePanel()
-                              }
-                              Overlay(panel == Panel.Offset) {
-                                  OffsetPanel(vm)
-                              }
-                              Overlay(panel == Panel.Eq) {
-                                  EqPanel(vm) { idx -> pendingDelete = idx }
-                              }
+                  Column(Modifier.fillMaxSize()) {
+                      TopBar(
+                          vm = vm,
+                          panel = panel,
+                          onLeft = { panel = if (panel == Panel.None) Panel.List else Panel.None },
+                          onRight = { panel = Panel.Menu }
+                      )
+                      Box(Modifier.weight(1f).fillMaxWidth()) {
+                          Overlay(panel == Panel.List) {
+                              ListPanel(vm) { panel = Panel.None }
                           }
-                          Controls(vm)
+                          Overlay(panel == Panel.Menu) {
+                              MenuPanel(
+                                  onEq = { panel = Panel.Eq },
+                                  onViz = { panel = Panel.Viz },
+                                  onScan = { panel = Panel.None; requestAndScan(true) }
+                              )
+                          }
+                          Overlay(panel == Panel.Viz) {
+                              VizPanel(vm)
+                          }
+                          Overlay(panel == Panel.Eq) {
+                              EqPanel(vm) { idx -> pendingDelete = idx }
+                          }
                       }
+                      Controls(vm)
                   }
 
                   val pd = pendingDelete
                   if (pd != null && pd in vm.eqBands.indices) {
                       val band = vm.eqBands[pd]
                       ConfirmDelete(
-                          title = "Delete band?",
-                          msg = "Remove the " + band.freq + " Hz band from your equalizer?",
+                          freq = band.freq,
                           onCancel = { pendingDelete = null },
                           onDelete = {
                               vm.eqBands = vm.eqBands.filterIndexed { i, _ -> i != pd }
                               vm.pushEq()
                               pendingDelete = null
-                          }
-                      )
-                  }
-                  val pv = pendingViz
-                  if (pv != null) {
-                      val nm = vm.vizList.firstOrNull { it.id == pv }?.name ?: "this visualizer"
-                      ConfirmDelete(
-                          title = "Delete visualizer?",
-                          msg = "Remove \"" + nm + "\" from your list?",
-                          onCancel = { pendingViz = null },
-                          onDelete = {
-                              vm.removeViz(pv)
-                              pendingViz = null
                           }
                       )
                   }
@@ -1962,12 +1671,10 @@ jobs:
 
           // ---------------------------------------------------------------- menu
           @Composable
-          fun MenuPanel(onEq: () -> Unit, onVizAdd: () -> Unit, onVizList: () -> Unit, onOffset: () -> Unit, onScan: () -> Unit) {
+          fun MenuPanel(onEq: () -> Unit, onViz: () -> Unit, onScan: () -> Unit) {
               Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
                   MenuRow("Equalizer", "Add bands and shape the sound", onEq) { IconEq() }
-                  MenuRow("Add Visualizer", "Paste or import an HTML visualizer", onVizAdd) { IconAddViz() }
-                  MenuRow("Visualizers", "Pick which one is on screen", onVizList) { IconViz() }
-                  MenuRow("Offset", "Two sliders: sync and Bluetooth", onOffset) { IconOffset() }
+                  MenuRow("Visualizer", "Bass range, flares, timing", onViz) { IconViz() }
                   MenuRow("Scan Files", "Find songs on this device", onScan) { IconScan() }
               }
           }
@@ -1989,269 +1696,71 @@ jobs:
               }
           }
 
-          // ---------------------------------------------------------------- offset
-          /** Slider position -> offset ms (-5000..+5000), snaps to 0 near the center. */
-          fun offFrom(x: Float, w: Float): Int {
-              val v = ((x / w).coerceIn(0f, 1f) * 10000f - 5000f).roundToInt()
-              return if (v > -50 && v < 50) 0 else v
-          }
-
+          // ---------------------------------------------------------------- visualizer settings
           @Composable
-          fun OffsetSlider(title: String, v: Int, onSet: (Int) -> Unit) {
+          fun SliderRow(label: String, valueText: String, frac: Float, onFrac: (Float) -> Unit) {
+              val cb by rememberUpdatedState(onFrac)
               var wPx by remember { mutableStateOf(1f) }
-              val f = ((v + 5000) / 10000f).coerceIn(0f, 1f)
-              Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
+              val f = frac.coerceIn(0f, 1f)
+              Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp)) {
                   Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                      Text(title, color = Color(0xCCFFFFFF), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                      Text(
-                          if (v == 0) "0 ms (off)" else if (v < 0) v.toString() + " ms" else "+" + v + " ms",
-                          color = CDim, fontSize = 12.sp
-                      )
+                      Text(label, color = Color(0xCCFFFFFF), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                      Text(valueText, color = CDim, fontSize = 11.sp)
                   }
                   Box(
                       Modifier
                           .fillMaxWidth()
-                          .height(40.dp)
+                          .height(30.dp)
                           .onSizeChanged { wPx = it.width.toFloat().coerceAtLeast(1f) }
-                          .pointerInput(Unit) {
-                              detectTapGestures { o -> onSet(offFrom(o.x, wPx)) }
-                          }
+                          .pointerInput(Unit) { detectTapGestures { o -> cb((o.x / wPx).coerceIn(0f, 1f)) } }
                           .pointerInput(Unit) {
                               detectHorizontalDragGestures(
-                                  onDragStart = { o -> onSet(offFrom(o.x, wPx)) },
-                                  onHorizontalDrag = { ch, _ -> onSet(offFrom(ch.position.x, wPx)) }
+                                  onDragStart = { o -> cb((o.x / wPx).coerceIn(0f, 1f)) },
+                                  onHorizontalDrag = { ch, _ -> cb((ch.position.x / wPx).coerceIn(0f, 1f)) }
                               )
                           },
                       contentAlignment = Alignment.CenterStart
                   ) {
                       Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(99.dp)).background(CSurf3))
-                      Box(Modifier.align(Alignment.Center).width(2.dp).height(14.dp).background(CDim))
+                      Box(Modifier.fillMaxWidth(f).height(4.dp).clip(RoundedCornerShape(99.dp)).background(Color(0xCCFFFFFF)))
                       Box(
                           Modifier
                               .offset { IntOffset((f * wPx - 7.dp.toPx()).roundToInt(), 0) }
                               .size(14.dp).clip(CircleShape).background(Color.White)
                       )
                   }
-                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                      Text("-5000 visuals later", color = CDim, fontSize = 10.sp)
-                      Text("0", color = CDim, fontSize = 10.sp)
-                      Text("+5000 visuals earlier", color = CDim, fontSize = 10.sp)
-                  }
-                  Box(Modifier.height(8.dp))
-                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                      PillBtn("-10", Modifier.weight(1f)) { onSet(v - 10) }
-                      PillBtn("+10", Modifier.weight(1f)) { onSet(v + 10) }
-                      PillBtn("Center (0)", Modifier.weight(1f)) { onSet(0) }
-                  }
               }
           }
 
           @Composable
-          fun OffsetPanel(vm: PlayerVm) {
-              val total = vm.totalMs
-              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                  Column(Modifier.fillMaxWidth().padding(start = 4.dp, top = 6.dp, bottom = 14.dp)) {
-                      Text("Offset", color = CText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                      Text("LEFT = VISUALS LATER, RIGHT = VISUALS EARLIER", color = CDim, fontSize = 10.sp, letterSpacing = 0.6.sp)
-                  }
-                  OffsetSlider("1. Sync (wired / phone speaker)", vm.syncMs) { vm.setSync(it) }
-                  Box(Modifier.height(20.dp))
-                  OffsetSlider("2. Bluetooth / wireless extra", vm.btMs) { vm.setBt(it) }
-                  Box(Modifier.height(18.dp))
-                  Text(
-                      "Total: " + (if (total > 0) "+" else "") + total + " ms  (slider 1 + slider 2)",
-                      color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-                      modifier = Modifier.padding(horizontal = 10.dp)
-                  )
-                  Box(Modifier.height(6.dp))
-                  Text(
-                      "Set slider 1 once with wired earphones. Slider 2 stays 0 for wired; with Bluetooth only touch slider 2. Total below 0: the visuals wait. Total above 0: the app delays the music itself so the visuals lead (a seek or pause then reacts that much later).",
-                      color = CDim, fontSize = 11.sp, lineHeight = 16.sp,
-                      modifier = Modifier.padding(horizontal = 10.dp)
-                  )
-                  Box(Modifier.height(20.dp))
-              }
-          }
-
-          // ---------------------------------------------------------------- visualizers
-          @Composable
-          fun VizRow(name: String, active: Boolean, onDelete: (() -> Unit)?, onClick: () -> Unit) {
-              Row(
-                  Modifier
-                      .fillMaxWidth()
-                      .padding(vertical = 2.dp)
-                      .clip(RoundedCornerShape(14.dp))
-                      .background(if (active) Color(0x14FFFFFF) else Color.Transparent)
-                      .tap(onClick)
-                      .padding(horizontal = 12.dp, vertical = 10.dp),
-                  verticalAlignment = Alignment.CenterVertically
-              ) {
-                  Box(
-                      Modifier.size(12.dp).clip(CircleShape)
-                          .background(if (active) CGreen else CSurf3)
-                  )
-                  Text(
-                      name, color = if (active) Color.White else CText, fontSize = 14.sp,
-                      fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                      modifier = Modifier.weight(1f).padding(horizontal = 12.dp)
-                  )
-                  if (active) Text("ON", color = CGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                  if (onDelete != null) {
-                      Box(Modifier.width(8.dp))
+          fun VizPanel(vm: PlayerVm) {
+              var tick by remember { mutableStateOf(0) }
+              key(tick) {
+                  Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+                      VizSlider(vm, "Low end (top)", Cfg.lowHz.toFloat(), 20f, 80f, { "${it.roundToInt()} Hz" }) { Cfg.lowHz = it.roundToInt() }
+                      VizSlider(vm, "High end (bottom)", Cfg.highHz.toFloat(), 90f, 250f, { "${it.roundToInt()} Hz" }) { Cfg.highHz = it.roundToInt() }
+                      VizSlider(vm, "Sensitivity", Cfg.sens, 0.5f, 2f, { "%.2fx".format(it) }) { Cfg.sens = it }
+                      VizSlider(vm, "Wave height", Cfg.height, 0.3f, 2f, { "%.2fx".format(it) }) { Cfg.height = it }
+                      VizSlider(vm, "Pointiness", Cfg.point, 1f, 3f, { "%.1f".format(it) }) { Cfg.point = it }
+                      VizSlider(vm, "Tail delay", Cfg.tailMs.toFloat(), 0f, 120f, { "${it.roundToInt()} ms" }) { Cfg.tailMs = it.roundToInt() }
+                      VizSlider(vm, "Shake", Cfg.shake, 0f, 2.5f, { "%.2fx".format(it) }) { Cfg.shake = it }
+                      VizSlider(vm, "Particles", Cfg.particles.toFloat(), 0f, 400f, { "${it.roundToInt()}" }) { Cfg.particles = it.roundToInt() }
+                      VizSlider(vm, "Sync offset (+ = earlier)", Cfg.syncMs.toFloat(), -300f, 300f, { "${it.roundToInt()} ms" }) { Cfg.syncMs = it.roundToInt() }
                       Box(
-                          Modifier.size(30.dp).clip(CircleShape).background(Color(0x10FFFFFF)).tap(onDelete),
-                          contentAlignment = Alignment.Center
-                      ) { Text("x", color = Color(0x99FFFFFF), fontSize = 14.sp) }
+                          Modifier.padding(12.dp).clip(RoundedCornerShape(12.dp)).background(CSurf2)
+                              .tap { vm.resetViz(); tick++ }.padding(horizontal = 20.dp, vertical = 12.dp)
+                      ) { Text("Reset", color = CText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
                   }
               }
           }
 
           @Composable
-          fun VizListPanel(vm: PlayerVm, onPicked: () -> Unit, askDelete: (String) -> Unit) {
-              Column(Modifier.fillMaxSize()) {
-                  Column(Modifier.fillMaxWidth().padding(start = 4.dp, top = 6.dp, bottom = 10.dp)) {
-                      Text("Visualizers", color = CText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                      Text("TAP ONE TO APPLY IT", color = CDim, fontSize = 10.sp, letterSpacing = 0.6.sp)
-                  }
-                  LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-                      item {
-                          VizRow("None (grey background)", vm.vizSel.isEmpty(), null) {
-                              vm.applyViz(""); onPicked()
-                          }
-                      }
-                      items(vm.vizList, key = { it.id }) { v ->
-                          VizRow(v.name, vm.vizSel == v.id, { askDelete(v.id) }) {
-                              vm.applyViz(v.id); onPicked()
-                          }
-                      }
-                      if (vm.vizList.isEmpty()) {
-                          item {
-                              Text(
-                                  "No visualizers yet.\nMenu > Add Visualizer to paste or import one.",
-                                  color = CDim, fontSize = 12.sp, textAlign = TextAlign.Center, lineHeight = 18.sp,
-                                  modifier = Modifier.fillMaxWidth().padding(26.dp)
-                              )
-                          }
-                      }
-                  }
-              }
-          }
-
-          @Composable
-          fun VizAddPanel(vm: PlayerVm, onGuide: () -> Unit, onDone: () -> Unit) {
-              val ctx = LocalContext.current
-              var draft by remember { mutableStateOf("") }
-              val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-                  if (uri != null) {
-                      try {
-                          val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                          if (bytes != null && bytes.size <= 4_000_000) {
-                              draft = String(bytes, Charsets.UTF_8)
-                          } else {
-                              Toast.makeText(ctx, "File too big or unreadable", Toast.LENGTH_SHORT).show()
-                          }
-                      } catch (e: Exception) {
-                          Toast.makeText(ctx, "Could not read the file", Toast.LENGTH_SHORT).show()
-                      }
-                  }
-              }
-              fun paste() {
-                  val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                  val clip = cm.primaryClip
-                  val t = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(ctx).toString() else ""
-                  if (t.isBlank()) Toast.makeText(ctx, "Clipboard is empty", Toast.LENGTH_SHORT).show() else draft = t
-              }
-              val has = draft.isNotBlank() && draft.contains("<")
-              val name = if (has) VizStore.parseName(draft) else ""
-
-              Column(Modifier.fillMaxSize()) {
-                  Row(
-                      Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 12.dp),
-                      verticalAlignment = Alignment.CenterVertically
-                  ) {
-                      Column(Modifier.weight(1f)) {
-                          Text("Add Visualizer", color = CText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                          Text("PASTE OR IMPORT ONE HTML FILE", color = CDim, fontSize = 10.sp, letterSpacing = 0.6.sp)
-                      }
-                      Box(
-                          Modifier.size(36.dp).clip(CircleShape).background(Color(0x1AFFFFFF)).tap(onGuide),
-                          contentAlignment = Alignment.Center
-                      ) { Text("?", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
-                  }
-                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                      PillBtn("Paste", Modifier.weight(1f)) { paste() }
-                      PillBtn("Import file", Modifier.weight(1f)) { picker.launch("*/*") }
-                      PillBtn("Clear", Modifier.weight(1f), enabled = draft.isNotEmpty()) { draft = "" }
-                  }
-                  Box(Modifier.height(12.dp))
-                  Column(
-                      Modifier
-                          .weight(1f)
-                          .fillMaxWidth()
-                          .clip(RoundedCornerShape(12.dp))
-                          .background(Color(0x10FFFFFF))
-                          .border(1.dp, Color(0x1AFFFFFF), RoundedCornerShape(12.dp))
-                          .verticalScroll(rememberScrollState())
-                          .padding(12.dp)
-                  ) {
-                      if (draft.isEmpty()) {
-                          Text(
-                              "Nothing yet.\nTap ? for the guide you can give to any AI, copy the HTML it makes, then tap Paste.",
-                              color = CDim, fontSize = 12.sp, lineHeight = 18.sp
-                          )
-                      } else {
-                          Text(
-                              "Name: " + (if (has) name else "(not HTML?)") + "   " + (draft.length / 1024 + 1) + " KB",
-                              color = if (has) CGreen else CHeart, fontSize = 12.sp, fontWeight = FontWeight.Bold
-                          )
-                          Box(Modifier.height(8.dp))
-                          Text(
-                              draft.take(1500) + (if (draft.length > 1500) "\n..." else ""),
-                              color = CDim, fontSize = 10.sp, lineHeight = 14.sp, fontFamily = FontFamily.Monospace
-                          )
-                      }
-                  }
-                  Box(Modifier.height(10.dp))
-                  PillBtn("Add to list", Modifier.fillMaxWidth(), enabled = has, primary = true) {
-                      val item = vm.addViz(draft)
-                      Toast.makeText(ctx, "Added: " + item.name, Toast.LENGTH_SHORT).show()
-                      draft = ""
-                      onDone()
-                  }
-                  Box(Modifier.height(8.dp))
-              }
-          }
-
-          @Composable
-          fun GuidePanel() {
-              val ctx = LocalContext.current
-              Column(Modifier.fillMaxSize()) {
-                  Row(
-                      Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 12.dp),
-                      verticalAlignment = Alignment.CenterVertically
-                  ) {
-                      Column(Modifier.weight(1f)) {
-                          Text("Guide for AI", color = CText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                          Text("COPY IT AND GIVE IT TO ANY AI", color = CDim, fontSize = 10.sp, letterSpacing = 0.6.sp)
-                      }
-                      PillBtn("Copy guide", primary = true) {
-                          val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                          cm.setPrimaryClip(ClipData.newPlainText("GreyPulse guide", GUIDE))
-                          Toast.makeText(ctx, "Guide copied", Toast.LENGTH_SHORT).show()
-                      }
-                  }
-                  Column(
-                      Modifier
-                          .weight(1f)
-                          .fillMaxWidth()
-                          .clip(RoundedCornerShape(12.dp))
-                          .background(Color(0x10FFFFFF))
-                          .verticalScroll(rememberScrollState())
-                          .padding(12.dp)
-                  ) {
-                      Text(GUIDE, color = Color(0xCCFFFFFF), fontSize = 11.sp, lineHeight = 16.sp, fontFamily = FontFamily.Monospace)
-                  }
-                  Box(Modifier.height(8.dp))
+          fun VizSlider(vm: PlayerVm, label: String, start: Float, lo: Float, hi: Float, show: (Float) -> String, set: (Float) -> Unit) {
+              var v by remember { mutableStateOf(start) }
+              SliderRow(label, show(v), (v - lo) / (hi - lo)) {
+                  v = lo + it * (hi - lo)
+                  set(v)
+                  vm.saveViz()
               }
           }
 
@@ -2463,7 +1972,7 @@ jobs:
           }
 
           @Composable
-          fun ConfirmDelete(title: String, msg: String, onCancel: () -> Unit, onDelete: () -> Unit) {
+          fun ConfirmDelete(freq: Int, onCancel: () -> Unit, onDelete: () -> Unit) {
               Box(
                   Modifier
                       .fillMaxSize()
@@ -2487,10 +1996,10 @@ jobs:
                           contentAlignment = Alignment.Center
                       ) { IconTrash() }
                       Box(Modifier.height(14.dp))
-                      Text(title, color = CText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                      Text("Delete band?", color = CText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                       Box(Modifier.height(6.dp))
                       Text(
-                          msg,
+                          "Remove the " + freq + " Hz band from your equalizer?",
                           color = CDim, fontSize = 13.sp, textAlign = TextAlign.Center, lineHeight = 19.sp
                       )
                       Box(Modifier.height(18.dp))
@@ -2599,12 +2108,9 @@ jobs:
           }
           KOTLIN_EOF
 
-      - name: Generate dummy keystore
+      - name: Restore fixed signing keystore
         run: |
-          keytool -genkeypair -v -keystore app/dummy.keystore -alias dummy \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass password -keypass password \
-            -dname "CN=GreyPulseX, OU=Dev, O=Grey, L=NA, S=NA, C=US"
+          echo "MIIKggIBAzCCCiwGCSqGSIb3DQEHAaCCCh0EggoZMIIKFTCCBawGCSqGSIb3DQEHAaCCBZ0EggWZMIIFlTCCBZEGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFF7N1Ogud9IGX+7pbjli6+P/e1FZAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQkPYY26P+aYTUGizqRep6HwSCBNCv8aezOcHbcJNyDLCMRgcDn7aci1wSEFtOQnnG/fKaIljMDK56tUdHSmXRqnuu6oANaxAPZwwodfI39Q3ISkDHKr0LdZ1knIvUAhlsDw0S45PdXzc6antjfJcdiHzVIOK0+Tq2RCz/2HNnTSqQRz9N2ltSBOcFD0DxnnUpNj7jJ+IUqK6DlqngAHPVqe93nxKlZhuJOOazjIAP0YDvLxNVl5Sw2Q4uyAlyhLac10Uav32yac7m22l/I4UHV9Sz8NWtwHmcxPjG8i2AkOwoKynyxY1mjK4iCL5XvEqb1v87Hz0atPMI0tTXccuCYzuJcJMw//QiYC683Wa5Z0L9FyVNLJjgJ4UO9n/mrwuGt2YHx8pwFsYxyrSfUy/wRMTflCEoibP23gR9l//CBbYvTDX23AXagYCaeABYH6tVOrmdglY8LSK6XgkACQjS+u/qU9jCN6xsWYJM7+mrN6MhqIj2C/9VOuJJAsCBQ7153xTKFlHxoen1HQNAkvIp8yZMDBUteCaJh5D7RDLRps7G33+VffmyofUPpmT3mjV9nZYBDDHMrHc6p+XLxt+Ofk4IMkfLVeSCt8J7WDl424LegqJqYQ2qv1jxnXUi0nvnNj7jTkoTVXSXKWMfwxjzyoMWBdud51VK0bvfc4tWfZBVVEP+w4BP3gs5w+EcWhkLAZsBU1Ncc3canq5ptAq1TPwhtwkeFnrgjXGuGVlAHarq8ZQh87puFFiMTS9Hm2q5eU9YFCsduPxfbxbOZlVYJDj1YXI3j8MffwcoCyiNZei9LIx1QS8ExJ+A8nzHPznvCBwOb2aHgeZfRmTtBrAfxclvrLA7Z7H2OicTxnrmz1NRH5dAC1GkpozmZKqMfZc2o1TIdYnsfQkCv2s6lZfr07xEKUC3BWiUJK46wv4zhynJzoBtdN3HguFaZ2n+JnKURg1/vjnGvnh6CkCiCn49+zzLF4zrP3fuQM1cBVBkqVKv0Q8yrNuFyWbdpPMpjhoZr9dKd3vhMsNS5MYCM+3pdIKtNrAZjcH61CScqjzbiWAqNoajbsjbTLHX4yf1wm6JPooHMcCUEiLsHHmhJnZ2iJoZmwp36/85tOqvFbQbzL2zRIiWVDr7ZCC+9/K00hsrWUxn1OiHQd1+3sFjlc9d92PTrRW99Q8Ve+vR8P2jIXbPKI7GBPPKBz3r7mkGQRBDyJyI3NKELjkZjW20Xg2e2QFez7e6+Ef6x/+K4sbIVNpOPifWQRDPjGXHkABe7ThTlDHSbGV+G9RhvolVC1O7N/9xMdLSFTJJcHne5a5lxZuF0LAeC4icMAkA7AFXZLd+veoea5u42PFZOj7To2Czs96NcVVjXemh/eK5Hasfwsj02Txfbx69OSZV3mx8UwMrrDB7OjP/u/tTK6RnzfMdHWaJGgZ2Stz9/pyod79AkLQSS2P4LIUv+xb/IzYowBUvHN4WHwP19TbY/FpD+Ya81b9KX/LuHwU7eDBFBQUU7sy0wdNFQiusVWfyrnPaDHWUv1qLRRjwDoeXGazKoUKq0u8UsP6EGg6tHxJyvIYj5HMQorm22x780r5sc8s/S8Mb4vlYWvP3/qQvazv6qxrG1cgAXNtryK7TQjRm+merTmAUKbPBm94mE5N04twH/P3qkDcQ4DE+MBkGCSqGSIb3DQEJFDEMHgoAZwByAGUAeQBiMCEGCSqGSIb3DQEJFTEUBBJUaW1lIDE3OTYxOTk2NTU1ODQwggRhBgkqhkiG9w0BBwagggRSMIIETgIBADCCBEcGCSqGSIb3DQEHATBmBgkqhkiG9w0BBQ0wWTA4BgkqhkiG9w0BBQwwKwQUS6shpB1CAnaJyAMHCKCZRRq8rVICAicQAgEgMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBBOvlOlKHI/JkHTxVcdi1tjgIID0Om6GqhUrgFPIvomij+RY+adb0xy9TpIed+eSyiCPJJmv0fM4WVH8j+qDQQrpqUn5pFAsv1BerJP2xTOOVGrQqKk6IrI94inV5jJE82Zp8DUl1Bn6Dk8lAAAABZwC8btNicN0YT06KRh+oIQDr6IlSJlFeppF59g/mv+vAgNeaZinc5nEYjz14uiebs4Dd7WkALj4am3qLox8Ha52JYRgz3cNpiKDXRkdbyIynWHBddp5r8xZKBPU39OuGYa3q1Of69XgtfZ7ZD2Za0Iwk5XI8XQb6fVIw5EVQr4NAiLCNphwTdiYaE77c9TJagXW2+natAk96EXbtB4+5VG5dKneswM+LcMYN9IdYMAhOCsxJ3TAcRlQfXM7hB2DrBs/QNfJEV5aYVj/lmwLKwyMJSXa5PLDs7ryWHkA/aC98MzqVoJkqyWQuuZ3mre4JBfZJHEd6O2yvpT8wjZjTckERNXYvi0KtLwmgg2ELRMnUElNpP/H211WOIxklvtyVjq4CWuyCusyGYHkkknjKCt6lyxpNZUqfsz4J54rlF8/cgTr1YJWtURSPddHUo+6M9QjUJAugZAjSEOdsKdMrBwfVKtNvOySpBOiBd/+hhxhYyBtfHDtFbbYLxi3Dqc1Vx8xOrSgySbND/LuzoXY6dGEjPvH8ax6/5Bg4UP3pvuUVBaR4YFkvxjg7u2pJ3vPQG6mubkJiaeGK8/ueajKW+8yWlD+DpFzOhjPykrKyBaED4B22hdwNgJ3miSHPvXZLPZAXL5Q8JpmIjKvJuu03uRvwx2CWavARKt+dEL8oPff0ZuAv01ay74VtK+ThLhjPy9M0Nb/TdSwWtTwOC2o9dVAs2aQraKtiZ54Zw5g2J9yzGmhgHPlNQ8lBIa9igLYaZPsMSrIoIfnvTYsHqUQVddQKJo5cZpviT/bYxVra1+mHgJb+9PbjwHSxyrBo8RNUTa88Ol9M+mi1qwjikUZGdfK6osxsulsgljkbxS89PApnxSisEuf9660EVtK6bcKSt74K5Xwsjs7WJ3t2U4QO56iPVqBH4NsOYv/qQtBzwDiiidzy2bhaNU/NFvp7deH6mIw0NdsKfyvIoO5sRqIXPDc8EgjPE70vku6pbbuYUoKdHWU2dO7p9oolHtS3a6qiBgZW3mw5fqxS90y3YtsBtZikMfNhl4z2REiNSM9uBGZKYFbyNL1b9aiLUvYRfVmgz5rrl7qymSdLh5/ul/kF9U0E3iklW25k1fpEFs1oGul7L6VH2YEaWDivm5ET3qjyleY8KGnyb7HOvZzmMXN5ResV/SZNowTTAxMA0GCWCGSAFlAwQCAQUABCDqrMk2IivUIa6nqxjNM3/R/VK20oen8kCVQv18Ifg6qwQUQq0Qn+HDwmwU0RARMhBy+a5JYfYCAicQ" | base64 -d > app/release.keystore
 
       - name: Generate launcher icons
         run: |
@@ -2619,7 +2125,7 @@ jobs:
               S = sz * 4
               im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
               d = ImageDraw.Draw(im)
-              bg = (43, 43, 48, 255)
+              bg = (24, 24, 27, 255)
               if rnd:
                   d.ellipse((0, 0, S - 1, S - 1), fill=bg)
               else:
@@ -2650,16 +2156,16 @@ jobs:
           APK=app/build/outputs/apk/release/app-arm64-v8a-release.apk
           ls -la app/build/outputs/apk/release/
           BT=$(ls -d /usr/local/lib/android/sdk/build-tools/* | sort -V | tail -1)
-          "$BT/apksigner" verify --verbose "$APK"
+          "$BT/apksigner" verify --verbose --print-certs "$APK"
 
       - name: Bundle output
         run: |
           mkdir -p bundle
-          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk bundle/GreyPulseX.apk
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk bundle/GreyPulse.apk
           cp -r app/src bundle/source
-          cp .github/workflows/build.yml bundle/build.yml
+          cp .github/workflows/*.yml bundle/
           {
-            echo "App: GreyPulseX (com.grey.pulsex)"
+            echo "App: GreyPulse (com.grey.pulse)"
             echo "Build number: ${BUILD_NUMBER}"
             echo "Commit: ${GITHUB_SHA}"
             echo "Built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -2668,6 +2174,6 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GreyPulseX-${{ github.run_number }}
+          name: GreyPulse-${{ github.run_number }}
           path: bundle
           retention-days: 30
