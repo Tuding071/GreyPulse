@@ -484,6 +484,8 @@ jobs:
               private val out = FloatArray(Frames.POINTS)
               private val raw = FloatArray(Frames.POINTS)
               private var lvl = 0f
+              private val norm = FloatArray(Frames.POINTS)
+              private val age = IntArray(Frames.POINTS)
               private val delay = FloatArray(32)       // fast values, held back to line up with the window centre
               private val lag = Math.round(WIN / 2f / hop)
               private var frameNo = 0
@@ -552,8 +554,10 @@ jobs:
                   // the gate stops the long window from showing a hit before it happens
                   val gate = min(1f, kc * 2f)
                   val range = RANGE_DB * Cfg.sens
+                  for (p in 0 until Frames.POINTS) norm[p] = ((raw[p] - (peakDb - range)) / range).coerceIn(0.0, 1.0).toFloat()
+                  soloLowest()
                   for (p in 0 until Frames.POINTS) {
-                      val v = ((raw[p] - (peakDb - range)) / range).coerceIn(0.0, 1.0).toFloat() * gate
+                      val v = norm[p] * gate
                       out[p] += (v - out[p]) * (if (v > out[p]) ATTACK else RELEASE)
                   }
 
@@ -565,6 +569,39 @@ jobs:
                   Frames.timeUs[s] = centreUs
                   Frames.level[s] = lvl
                   Frames.head = h + 1
+              }
+
+              /**
+               * One note stands out: the lowest strong peak wins and keeps its whole hump.
+               * Any other peak is shown for 50 ms (5 frames), then shrinks away while it keeps sounding.
+               */
+              private fun soloLowest() {
+                  val n = Frames.POINTS
+                  var mx = 0f
+                  for (p in 0 until n) if (norm[p] > mx) mx = norm[p]
+                  var w = -1
+                  val need = max(0.3f, mx * 0.5f)
+                  for (p in 0 until n) {
+                      val l = if (p > 0) norm[p - 1] else -1f
+                      val r = if (p < n - 1) norm[p + 1] else -1f
+                      if (norm[p] >= need && norm[p] >= l && norm[p] > r) { w = p; break }
+                  }
+                  if (w < 0) {
+                      java.util.Arrays.fill(age, 0)
+                      return
+                  }
+                  var lo = w
+                  while (lo > 0 && norm[lo - 1] <= norm[lo]) lo--
+                  var hi = w
+                  while (hi < n - 1 && norm[hi + 1] <= norm[hi]) hi++
+                  for (p in 0 until n) {
+                      if (p in lo..hi || norm[p] < 0.2f) {
+                          age[p] = 0
+                      } else {
+                          age[p]++
+                          if (age[p] > GRACE) norm[p] *= max(0f, 1f - (age[p] - GRACE) * 0.34f)
+                      }
+                  }
               }
 
               private fun mag(k: Int) = sqrt(re[k] * re[k] + im[k] * im[k])
@@ -610,6 +647,7 @@ jobs:
               companion object {
                   const val WIN = 1024
                   private const val NFFT = 2048
+                  private const val GRACE = 5          // frames (50 ms) other notes may show
                   private const val RANGE_DB = 20.0
                   private const val FLOOR_PEAK = -36.0
                   private const val ATTACK = 0.63f     // about 10 ms at 100 frames per second
@@ -771,7 +809,6 @@ jobs:
               private val rnd = Random(7)
               private class Dot(var a: Float, var r: Float, var s: Float)
               private val dots = Array(400) { Dot(rnd.nextFloat() * TAU, rnd.nextFloat(), 0.4f + rnd.nextFloat()) }
-              private val inner = Array(60) { Dot(rnd.nextFloat() * TAU, sqrt(rnd.nextFloat()) * 0.9f, 0.6f + rnd.nextFloat() * 2f) }
 
               private var lastNs = 0L
               private var level = 0f
@@ -896,34 +933,24 @@ jobs:
 
                   for (l in 4 downTo 0) drawLayer(canvas, l, radius, unit)
 
-                  // centre disc, ring, dots and name
+                  // centre disc and name
                   fill.color = 0xFF050506.toInt()
                   canvas.drawCircle(0f, 0f, radius, fill)
-                  line.color = Color.WHITE
-                  for ((wd, a) in GLOW) {
-                      line.strokeWidth = (6f + wd) * unit
-                      line.alpha = a
-                      canvas.drawCircle(0f, 0f, radius, line)
-                  }
-                  line.strokeWidth = 6f * unit
-                  line.alpha = 255
-                  canvas.drawCircle(0f, 0f, radius, line)
-                  fill.color = Color.WHITE
-                  fill.alpha = 140
-                  for (d in inner) {
-                      if (playing) d.a += dt * (0.05f + level * 0.3f)
-                      canvas.drawCircle(cos(d.a) * d.r * radius, sin(d.a) * d.r * radius, d.s * unit, fill)
-                  }
-                  text.color = Color.WHITE
+                  // name: muted, then lights up and glows when the circle is big (on the beat)
+                  val g = ((level - 0.25f) / 0.6f).coerceIn(0f, 1f)
+                  val grey = 0x6E + ((0xFF - 0x6E) * g).toInt()
+                  text.color = Color.rgb(grey, grey, grey)
+                  if (g > 0.03f) text.setShadowLayer(radius * 0.16f * g, 0f, 0f, Color.argb((255 * g).toInt(), 255, 255, 255))
+                  else text.clearShadowLayer()
                   text.typeface = Typeface.DEFAULT_BOLD
                   text.textSize = radius * 0.42f
                   text.letterSpacing = 0.02f
                   canvas.drawText("GREY", 0f, -radius * 0.02f, text)
-                  text.color = 0xFFA1A1AA.toInt()
                   text.typeface = Typeface.DEFAULT
                   text.textSize = radius * 0.22f
                   text.letterSpacing = 0.45f
                   canvas.drawText("PULSE", radius * 0.05f, radius * 0.34f, text)
+                  text.clearShadowLayer()
                   canvas.restore()
 
                   if (playing || live || level > 0.002f) postInvalidateOnAnimation() else lastNs = 0L
