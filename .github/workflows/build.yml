@@ -408,7 +408,7 @@ jobs:
               @Volatile var syncMs = 0
 
               fun load(p: android.content.SharedPreferences) {
-                  lowHz = p.getInt("v_low", 25).coerceIn(20, 80)
+                  lowHz = p.getInt("v_low", 25).coerceIn(1, 80)
                   highHz = p.getInt("v_high", 130).coerceIn(90, 250)
                   sens = p.getFloat("v_sens", 1f)
                   height = p.getFloat("v_height", 1f)
@@ -793,8 +793,8 @@ jobs:
 
               private val shapes = Array(5) { FloatArray(Frames.POINTS) }
               private val tmp = FloatArray(Frames.POINTS)
-              private val px = FloatArray(Frames.POINTS)
-              private val py = FloatArray(Frames.POINTS)
+              private val px = FloatArray(Frames.POINTS * 2)
+              private val py = FloatArray(Frames.POINTS * 2)
               private val path = Path()
               private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
               private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -913,7 +913,7 @@ jobs:
                   canvas.save()
                   canvas.translate(w / 2f + sx, h * 0.45f + sy)
                   val unit = w / 720f
-                  val radius = (150f + 34f * level) * unit
+                  val radius = (125f + 28f * level) * unit
 
                   // particles flying out from behind the centre, faster on bass
                   val count = Cfg.particles.coerceIn(0, dots.size)
@@ -976,21 +976,30 @@ jobs:
                       }
                   }
                   val reach = (105f + l * 24f) * Cfg.height
+                  // One closed shape. Top half: low Hz on the left to high Hz on the right.
+                  // Bottom half is the same shape turned 180 degrees: low Hz on the right to high Hz on the left.
+                  // The two halves meet on the left and right of the circle, so their ends are tapered to join.
+                  val taper = 4
+                  val total = last + 1
                   for (i in 0..last) {
-                      val a = (-PI / 2 + PI * i / last).toFloat()
-                      val r = radius + (2f + l * 3f + tmp[i].pow(Cfg.point) * reach) * unit
-                      px[i] = cos(a) * r
-                      py[i] = sin(a) * r
+                      val edge = min(i, last - i)
+                      val k = if (edge >= taper) 1f else (edge + 1f) / (taper + 1f)
+                      val r = radius + (2f + l * 3f + tmp[i].pow(Cfg.point) * k * reach) * unit
+                      val a = (PI + PI * i / last).toFloat()
+                      val c = cos(a)
+                      val s = sin(a)
+                      px[i] = c * r
+                      py[i] = s * r
+                      px[total + i] = -c * r
+                      py[total + i] = -s * r
                   }
+                  val cnt = total * 2
                   path.rewind()
-                  // right half from top to bottom, then the mirrored left half back up
-                  path.moveTo(0f, py[0])
-                  path.lineTo(px[0], py[0])
-                  for (i in 1 until last) path.quadTo(px[i], py[i], (px[i] + px[i + 1]) / 2f, (py[i] + py[i + 1]) / 2f)
-                  path.lineTo(px[last], py[last])
-                  path.lineTo(-px[last], py[last])
-                  for (i in last - 1 downTo 1) path.quadTo(-px[i], py[i], -(px[i] + px[i - 1]) / 2f, (py[i] + py[i - 1]) / 2f)
-                  path.lineTo(-px[0], py[0])
+                  path.moveTo((px[cnt - 1] + px[0]) / 2f, (py[cnt - 1] + py[0]) / 2f)
+                  for (i in 0 until cnt) {
+                      val j = (i + 1) % cnt
+                      path.quadTo(px[i], py[i], (px[i] + px[j]) / 2f, (py[i] + py[j]) / 2f)
+                  }
                   path.close()
 
                   // soft glow made of wide faint outlines (much cheaper than a blur)
@@ -1764,7 +1773,7 @@ jobs:
               var tick by remember { mutableStateOf(0) }
               key(tick) {
                   Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
-                      VizSlider(vm, "Low end (top)", Cfg.lowHz.toFloat(), 20f, 80f, { "${it.roundToInt()} Hz" }) { Cfg.lowHz = it.roundToInt() }
+                      VizSlider(vm, "Low end", Cfg.lowHz.toFloat(), 1f, 80f, { "${it.roundToInt()} Hz" }) { Cfg.lowHz = it.roundToInt() }
                       VizSlider(vm, "High end (bottom)", Cfg.highHz.toFloat(), 90f, 250f, { "${it.roundToInt()} Hz" }) { Cfg.highHz = it.roundToInt() }
                       VizSlider(vm, "Sensitivity", Cfg.sens, 0.5f, 2f, { "%.2fx".format(it) }) { Cfg.sens = it }
                       VizSlider(vm, "Wave height", Cfg.height, 0.3f, 2f, { "%.2fx".format(it) }) { Cfg.height = it }
